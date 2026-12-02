@@ -53,7 +53,11 @@ async def lifespan(app: FastAPI):
     """Khởi động và dọn dẹp khi tắt"""
     logger.info(f"🚀 Khởi động {settings.APP_NAME} v{settings.APP_VERSION}")
 
-    # Kiểm tra License Key & toàn vẹn Public Key
+    # Kiểm tra License Key & toàn vẹn Public Key & Mã nguồn
+    from integrity import verify_integrity_manifest
+    int_ok, int_msg = verify_integrity_manifest()
+    if not int_ok:
+        raise RuntimeError(f"Code integrity check failed: {int_msg}")
     if _PUBLIC_KEY_B64 != _EXPECTED_PUB:
         raise RuntimeError("License module integrity check failed")
     lic_ok, lic_msg, _ = verify_license(settings.LICENSE_KEY)

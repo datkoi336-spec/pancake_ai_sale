@@ -141,13 +141,15 @@ def test_release_package_and_http_auto_update_simulation(tmp_path):
                 download_url_override=f"http://127.0.0.1:{port}/dist/pancake_ai_sale-v1.0.1.zip",
             )
 
-            # Verify zip excluded secrets & DB
+            # Verify zip excluded secrets, DB, and raw .py source (compiled to .pyc + integrity.sig)
             zip_path = master_dir / "dist" / "pancake_ai_sale-v1.0.1.zip"
             assert zip_path.exists()
             with zipfile.ZipFile(zip_path, "r") as zf:
                 names = set(zf.namelist())
-                assert "app/main.py" in names
-                assert "app/new_feature.py" in names
+                assert "app/main.pyc" in names
+                assert "app/new_feature.pyc" in names
+                assert "integrity.sig" in names
+                assert "app/main.py" not in names
                 assert ".env" not in names
                 assert "pancake_ai_sale.db" not in names
 
@@ -169,10 +171,10 @@ def test_release_package_and_http_auto_update_simulation(tmp_path):
             )
             assert ok, f"Update failed: {msg}"
 
-            # Assert new version & new file installed
+            # Assert new version & new compiled file installed
             assert get_local_version(client_dir) == "1.0.1"
-            assert (client_dir / "app" / "new_feature.py").exists()
-            assert 'APP_VERSION = "1.0.1"' in (client_dir / "app" / "main.py").read_text(encoding="utf-8")
+            assert (client_dir / "app" / "new_feature.pyc").exists()
+            assert (client_dir / "integrity.sig").exists()
 
             # Assert protected data & secrets are 100% intact
             assert "SECRET_PANCAKE_123" in (client_dir / ".env").read_text(encoding="utf-8")
@@ -252,6 +254,7 @@ def test_auto_rollback_when_health_check_fails(tmp_path):
     assert get_local_version(client_dir) == "1.0.0"
     assert 'APP_VERSION = "1.0.0"' in (client_dir / "app" / "main.py").read_text(encoding="utf-8")
     assert not (client_dir / "app" / "new_feature.py").exists()
+    assert not (client_dir / "app" / "new_feature.pyc").exists()
     # Secrets & DB intact
     assert "SECRET_PANCAKE_123" in (client_dir / ".env").read_text(encoding="utf-8")
     assert (client_dir / "pancake_ai_sale.db").read_bytes() == b"SQLITE_ORDER_DATA_DO_NOT_DELETE"
@@ -315,3 +318,37 @@ def test_live_api_health_endpoint():
         data = resp.json()
         assert data["status"] == "ok"
         assert "version" in data
+
+
+def test_anti_tamper_integrity_check(tmp_path):
+    from integrity import compile_and_sign_dir, verify_integrity_manifest
+
+    pkg = _make_mock_release_source(tmp_path / "protected", version="1.0.0")
+    compile_and_sign_dir(pkg, PRIV_KEY_PATH)
+
+    # 1. Valid compiled & signed package passes
+    ok, msg = verify_integrity_manifest(pkg)
+    assert ok, msg
+    assert not (pkg / "app" / "main.py").exists()
+    assert (pkg / "app" / "main.pyc").exists()
+
+    # 2. Tampering with .pyc fails
+    orig_bytes = (pkg / "app" / "main.pyc").read_bytes()
+    (pkg / "app" / "main.pyc").write_bytes(orig_bytes + b"TAMPER")
+    ok, msg = verify_integrity_manifest(pkg)
+    assert not ok
+    assert "chinh sua" in msg
+    (pkg / "app" / "main.pyc").write_bytes(orig_bytes)
+
+    # 3. Dropping a fake .py override fails
+    (pkg / "app" / "main.py").write_text("print('cracked')\n", encoding="utf-8")
+    ok, msg = verify_integrity_manifest(pkg)
+    assert not ok
+    assert ".py" in msg
+    (pkg / "app" / "main.py").unlink()
+
+    # 4. Deleting integrity.sig on compiled build fails
+    (pkg / "integrity.sig").unlink()
+    ok, msg = verify_integrity_manifest(pkg)
+    assert not ok
+    assert "integrity.sig" in msg

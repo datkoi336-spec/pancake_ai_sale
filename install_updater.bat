@@ -30,25 +30,27 @@ if errorlevel 1 (
 echo [2/4] Dang ky Windows Task Scheduler (%TASK_NAME%)...
 set "EXEC_BIN=%PYW%"
 if not exist "%EXEC_BIN%" set "EXEC_BIN=%PY%"
+set "UPDATER_SCRIPT=updater.py"
+if exist "%APP_DIR%\updater.pyc" set "UPDATER_SCRIPT=updater.pyc"
 
 :: Thu dang ky ONSTART (neu chay voi quyen Administrator), neu khong thi dung ONLOGON
 net session >nul 2>&1
 if not errorlevel 1 (
-    schtasks /create /tn "%TASK_NAME%" /tr "\"%EXEC_BIN%\" \"%APP_DIR%\updater.py\"" /sc ONSTART /ru SYSTEM /rl HIGHEST /f >nul 2>&1
+    schtasks /create /tn "%TASK_NAME%" /tr "\"%EXEC_BIN%\" \"%APP_DIR%\%UPDATER_SCRIPT%\"" /sc ONSTART /ru SYSTEM /rl HIGHEST /f >nul 2>&1
     if not errorlevel 1 (
         echo [OK] Da dang ky chay ngam khi Windows khoi dong ^(ONSTART / SYSTEM^).
         goto :start_now
     )
 )
 
-schtasks /create /tn "%TASK_NAME%" /tr "\"%EXEC_BIN%\" \"%APP_DIR%\updater.py\"" /sc ONLOGON /f >nul 2>&1
+schtasks /create /tn "%TASK_NAME%" /tr "\"%EXEC_BIN%\" \"%APP_DIR%\%UPDATER_SCRIPT%\"" /sc ONLOGON /f >nul 2>&1
 if errorlevel 1 (
     echo [CANH BAO] Khong the tao Task Scheduler tu dong. Thu tao Shortcut trong Startup...
     powershell -NoProfile -ExecutionPolicy Bypass -Command ^
       "$ws = New-Object -ComObject WScript.Shell; " ^
       "$s = $ws.CreateShortcut([Environment]::GetFolderPath('Startup') + '\PancakeAISale_Updater.lnk'); " ^
       "$s.TargetPath = '%EXEC_BIN%'; " ^
-      "$s.Arguments = '\"%APP_DIR%\updater.py\"'; " ^
+      "$s.Arguments = '\"%APP_DIR%\%UPDATER_SCRIPT%\"'; " ^
       "$s.WorkingDirectory = '%APP_DIR%'; " ^
       "$s.WindowStyle = 7; " ^
       "$s.Save()"
@@ -59,7 +61,7 @@ if errorlevel 1 (
 
 :start_now
 echo [3/4] Khoi dong Silent Auto Updater ngay bay gio...
-start "" /D "%APP_DIR%" "%EXEC_BIN%" "%APP_DIR%\updater.py"
+start "" /D "%APP_DIR%" "%EXEC_BIN%" "%APP_DIR%\%UPDATER_SCRIPT%"
 
 echo [4/4] Hoan tat!
 echo Updater dang chay ngam va se tu dong kiem tra cap nhat moi 5 phut.

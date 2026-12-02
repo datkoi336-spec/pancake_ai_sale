@@ -227,10 +227,9 @@ def apply_update(
                 )
                 return False, err
 
-            # 3. Verify Ed25519 Signature
+            # 3. Verify Ed25519 Signature (pinned public key - cannot be overridden via update_config.json)
             if cfg.get("require_signature", True):
-                pub_b64 = cfg.get("public_key_b64", DEFAULT_PUBLIC_KEY_B64)
-                if not verify_release_signature(new_version, actual_sha256, signature, pub_b64):
+                if not verify_release_signature(new_version, actual_sha256, signature, DEFAULT_PUBLIC_KEY_B64):
                     zip_path.unlink(missing_ok=True)
                     err = "Chu ky so (Ed25519) khong hop le! Tu choi cai dat."
                     log.error(err)
@@ -446,6 +445,12 @@ def main() -> int:
         return 0
 
     log = setup_updater_logger("updater", BASE_DIR)
+    from integrity import verify_integrity_manifest
+    int_ok, int_msg = verify_integrity_manifest(BASE_DIR)
+    if not int_ok:
+        log.error(f"Code integrity check failed: {int_msg}")
+        return 1
+
     daemon_lock = FileLock(BASE_DIR / "updates" / "updater.lock")
     if not daemon_lock.acquire():
         log.info("Updater da dang chay o mot tien trinh khac. Thoat de tranh chay trung.")

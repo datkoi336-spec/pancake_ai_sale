@@ -1,13 +1,19 @@
 """
-Tao goi cai dat sach cho may khach lan dau (dist/pancake_ai_sale-client-v<version>.zip).
-Loai bo hoan toan .env, license.key, database, logs, venv, browser profile cua may chu.
+Tao goi cai dat sach & da bien dich (.pyc + integrity.sig) cho may khach lan dau.
+Loai bo hoan toan .env, license.key, database, logs, venv, browser profile, va ma nguon .py.
 """
 import argparse
 import json
+import shutil
+import tempfile
 import zipfile
 from pathlib import Path
 
+from integrity import compile_and_sign_dir
 from updater_core import BASE_DIR, get_local_version, is_protected_relpath, load_json
+
+DEFAULT_PRIV_KEY = BASE_DIR.parent / "license_keygen" / "private_key.pem"
+MASTER_ONLY_FILES = {"release.py", "build_client_package.py"}
 
 
 def build_client_zip(
@@ -15,6 +21,8 @@ def build_client_zip(
     owner: str = "",
     repo: str = "",
     branch: str = "main",
+    key_path: Path = DEFAULT_PRIV_KEY,
+    compile_bytecode: bool = True,
 ) -> Path:
     version = get_local_version(base_dir)
     dist_dir = base_dir / "dist"
@@ -38,44 +46,58 @@ def build_client_zip(
         b = cfg.get("github_branch", "main")
         cfg["version_url"] = f"https://raw.githubusercontent.com/{o}/{r}/{b}/version.json"
 
-    # Reset machine-specific fields so each client auto-generates its own MACHINE_ID
     cfg["machine_id"] = ""
     cfg["machine_name"] = ""
 
-    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with tempfile.TemporaryDirectory() as tmp:
+        staging = Path(tmp) / "pancake_ai_sale"
+        staging.mkdir(parents=True, exist_ok=True)
+
         for item in sorted(base_dir.rglob("*")):
             if not item.is_file():
                 continue
             rel = item.relative_to(base_dir).as_posix()
-            if is_protected_relpath(rel):
+            if is_protected_relpath(rel) or rel.startswith("tests/") or rel in MASTER_ONLY_FILES:
                 continue
-            if rel.startswith("tests/"):
-                continue
-            zf.write(item, arcname=f"pancake_ai_sale/{rel}")
+            dst = staging / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dst)
 
-        # Include clean update_config.json for the client
-        zf.writestr(
-            "pancake_ai_sale/update_config.json",
+        (staging / "update_config.json").write_text(
             json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
         )
 
-    # Sync copy to parent directory (e.g. C:\Users\admin\Downloads\AI tool auto update\)
-    import shutil
-    parent_copy = base_dir.parent / out_zip.name
-    shutil.copy2(out_zip, parent_copy)
+        if compile_bytecode and key_path.exists():
+            compile_and_sign_dir(staging, key_path)
+
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(staging.rglob("*")):
+                if item.is_file():
+                    rel = item.relative_to(staging).as_posix()
+                    zf.write(item, arcname=f"pancake_ai_sale/{rel}")
 
     return out_zip
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build clean client installer zip")
+    parser = argparse.ArgumentParser(description="Build protected client installer zip")
     parser.add_argument("--owner", default="", help="GitHub owner/username")
     parser.add_argument("--repo", default="", help="GitHub repository name")
     parser.add_argument("--branch", default="main", help="GitHub branch")
+    parser.add_argument("--key-path", default=str(DEFAULT_PRIV_KEY), help="Path to Ed25519 private_key.pem")
+    parser.add_argument("--no-compile", action="store_true", help="Skip .pyc compilation and integrity.sig")
     args = parser.parse_args()
 
-    out = build_client_zip(BASE_DIR, owner=args.owner, repo=args.repo, branch=args.branch)
-    print(f"Created client package: {out}")
+    out = build_client_zip(
+        BASE_DIR,
+        owner=args.owner,
+        repo=args.repo,
+        branch=args.branch,
+        key_path=Path(args.key_path),
+        compile_bytecode=not args.no_compile,
+    )
+    print(f"Created protected client package: {out}")
     return 0
 
 

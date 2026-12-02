@@ -39,6 +39,11 @@ def _find_app_browser() -> list[str] | None:
 
 
 def main():
+    from integrity import verify_integrity_manifest
+    int_ok, int_msg = verify_integrity_manifest()
+    if not int_ok:
+        raise RuntimeError(f"Code integrity check failed: {int_msg}")
+
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     server = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"],

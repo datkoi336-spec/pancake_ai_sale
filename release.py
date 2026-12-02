@@ -11,11 +11,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
+
+from integrity import compile_and_sign_dir
 
 from updater_core import (
     BASE_DIR,
@@ -86,24 +89,40 @@ def update_app_version_files(base_dir: Path, new_version: str) -> None:
             env_example.write_text(new_text, encoding="utf-8")
 
 
-def build_release_zip(base_dir: Path, version: str) -> Path:
+def build_release_zip(
+    base_dir: Path,
+    version: str,
+    key_path: Path = DEFAULT_PRIV_KEY,
+    compile_bytecode: bool = True,
+) -> Path:
     dist_dir = base_dir / "dist"
     dist_dir.mkdir(parents=True, exist_ok=True)
     zip_path = dist_dir / f"pancake_ai_sale-v{version}.zip"
     if zip_path.exists():
         zip_path.unlink()
 
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    master_only = {"release.py", "build_client_package.py"}
+    with tempfile.TemporaryDirectory() as tmp:
+        staging = Path(tmp) / "pkg"
+        staging.mkdir(parents=True, exist_ok=True)
         for item in sorted(base_dir.rglob("*")):
             if not item.is_file():
                 continue
             rel = item.relative_to(base_dir).as_posix()
-            if is_protected_relpath(rel):
+            if is_protected_relpath(rel) or rel == "version.json" or rel.startswith("tests/") or rel in master_only:
                 continue
-            if rel == "version.json":
-                # version.json is updated after sha256/signature are computed
-                continue
-            zf.write(item, arcname=rel)
+            dst = staging / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dst)
+
+        if compile_bytecode and key_path.exists():
+            compile_and_sign_dir(staging, key_path)
+
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for item in sorted(staging.rglob("*")):
+                if item.is_file():
+                    rel = item.relative_to(staging).as_posix()
+                    zf.write(item, arcname=rel)
     return zip_path
 
 
@@ -148,6 +167,7 @@ def create_release(
     publish: bool = False,
     notify: bool = True,
     download_url_override: str = "",
+    compile_bytecode: bool = True,
 ) -> dict:
     log = setup_updater_logger("release", base_dir)
     cfg = load_update_config(base_dir)
@@ -162,7 +182,7 @@ def create_release(
     repo = repo_name or cfg.get("github_repo", "pancake_ai_sale")
 
     update_app_version_files(base_dir, version)
-    zip_path = build_release_zip(base_dir, version)
+    zip_path = build_release_zip(base_dir, version, key_path=key_path, compile_bytecode=compile_bytecode)
     sha256_hex = compute_sha256(zip_path)
     signature = sign_release(version, sha256_hex, key_path)
 
@@ -219,6 +239,7 @@ def main() -> int:
     parser.add_argument("--skip-tests", action="store_true", help="Skip pytest before packaging")
     parser.add_argument("--publish", action="store_true", help="Git commit, tag, push and create GitHub Release")
     parser.add_argument("--no-notify", action="store_true", help="Skip Telegram notification")
+    parser.add_argument("--no-compile", action="store_true", help="Skip .pyc compilation and integrity.sig")
     args = parser.parse_args()
 
     current_ver = get_local_version(BASE_DIR)
@@ -234,6 +255,7 @@ def main() -> int:
         skip_tests=args.skip_tests,
         publish=args.publish,
         notify=not args.no_notify,
+        compile_bytecode=not args.no_compile,
     )
     print(f"Release v{manifest['version']} ready! SHA256={manifest['sha256']}")
     return 0
