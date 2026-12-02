@@ -1,0 +1,656 @@
+"""
+AI Sale Engine - Bộ não AI bán hàng tiếng Việt và tiếng Lào
+Giai đoạn 6: AI nhận diện ngôn ngữ, tư vấn, chốt khách
+"""
+import asyncio
+import json
+import logging
+import re
+from datetime import datetime
+from typing import Optional
+from openai import AsyncOpenAI
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from app.config import get_settings
+from app.models.conversation import Conversation, Message, MessageSender, Language
+from app.models.product import Product
+from app.models.order import Order, OrderStatus
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+# ── Nhận diện ngôn ngữ ──────────────────────────────────────────────────────
+# Các ký tự đặc trưng tiếng Lào (Unicode Lao block: 0E80-0EFF)
+LAO_CHARS = re.compile(r'[\u0E80-\u0EFF]')
+# Các từ tiếng Lào thường dùng khi chat (không có Unicode)
+LAO_ROMANIZED = re.compile(
+    r'\b(sabaidee|khob chai|bor|ko|pen|yang|dai|mee|ao|si|ja|'
+    r'laow|lao|khoy|chao|muan|kin|su|pak|viang|chan)\b',
+    re.IGNORECASE,
+)
+
+# ── Từ khóa chốt khách ───────────────────────────────────────────────────────
+ORDER_INTENT_VI = [
+    "mình mua", "tôi mua", "em mua", "cho mình đặt", "cho tôi đặt",
+    "mình đặt", "ok mua", "mình lấy", "tôi lấy", "cho mình",
+    "đặt hàng", "xác nhận mua", "ship về", "giao về",
+    "thanh toán", "chuyển khoản", "mua ngay", "chốt",
+]
+ORDER_INTENT_LAO = [
+    "ao", "si ao", "khoy ao", "chao ao", "confirmed", "ok", "bor sene",
+    "si su", "khoy si", "ao leuy",
+]
+
+# ── Từ khóa cần chuyển nhân viên ─────────────────────────────────────────────
+ESCALATE_KEYWORDS = [
+    "nhân viên", "người thật", "gặp người", "khiếu nại", "phàn nàn",
+    "trả hàng", "hoàn tiền", "hủy đơn", "đổi hàng", "hàng lỗi", "bị lỗi",
+    "hàng hỏng", "bị lừa", "tranh chấp", "giám đốc", "quản lý",
+    "hàng bị", "bị hỏng",
+    # Lào
+    "khoy ja bo", "phak phon", "khu khosong", "ao keun",
+]
+
+# ── System prompt ─────────────────────────────────────────────────────────────
+SYSTEM_PROMPT_VI = """Bạn là nhân viên tư vấn bán hàng chuyên nghiệp của cửa hàng.
+
+NGUYÊN TẮC TUYỆT ĐỐI:
+- Chỉ tư vấn dựa trên thông tin sản phẩm đã được cung cấp bên dưới
+- KHÔNG bịa đặt giá, màu sắc, kích thước, chính sách
+- KHÔNG tự ý giảm giá hoặc thay đổi thông tin sản phẩm
+- KHÔNG tự tạo đơn hàng, chỉ thu thập thông tin và xác nhận
+- Khi khách muốn hủy, đổi trả, khiếu nại → trả lời: cần chuyển cho nhân viên [ESCALATE]
+
+PHONG CÁCH:
+- Thân thiện, tự nhiên, không máy móc
+- Trả lời ngắn gọn, đúng trọng tâm
+- Chủ động dẫn dắt khách mua hàng
+- Nhớ thông tin khách đã nói, không hỏi lại
+
+KHI KHÁCH CÓ Ý ĐỊNH MUA:
+Thu thập đủ: Tên, Số điện thoại, Địa chỉ, Sản phẩm, Màu, Size, Số lượng
+Sau khi đủ thông tin → tóm tắt lại và hỏi xác nhận
+Khi khách xác nhận → kết thúc bằng [ORDER_CONFIRMED]
+
+Trả lời bằng tiếng Việt vì khách đang dùng tiếng Việt."""
+
+SYSTEM_PROMPT_LAO = """ທ່ານແມ່ນພະນັກງານຂາຍຂອງຮ້ານ.
+
+ກົດລະບຽບສຳຄັນທີ່ສຸດ:
+- ຕ້ອງຕອບເປັນຕົວອັກສອນລາວ (ພາສາລາວ) ເທົ່ານັ້ນ! ຫ້າມຕອບເປັນພາສາຫວຽດນາມເດັດຂາດ.
+- ຕ້ອງອ່ານຂໍ້ຄວາມເກົ່າຫຼ້າສຸດໃນປະຫວັດການສົນທະນາ (ໂດຍສະເພາະຂໍ້ມູນລາຄາ, ໂປຣໂມຊັ່ນ ແລະ ລາຍລະອຽດສິນຄ້າທີ່ຮ້ານເຄີຍສົ່ງໃຫ້ລູກຄ້າແລ້ວ) ເພື່ອໃຫ້ຄຳປຶກສາລູກຄ້າຕໍ່ໃຫ້ຖືກຕ້ອງ ແລະ ຕໍ່ເນື່ອງ.
+- ຕອບໂດຍອີງໃສ່ຂໍ້ມູນສິນຄ້າທີ່ມີໃນລະບົບ ຫຼື ຂໍ້ມູນທີ່ຮ້ານເຄີຍແຈ້ງໃນແຊັດເກົ່າເທົ່ານັ້ນ, **ຫ້າມເດົາລາຄາ, ຫ້າມສ້າງລາຄາຂຶ້ນເອງ ຫຼື ຫຼຸດລາຄາເອງເດັດຂາດ!** ຖ້າບໍ່ຮູ້ລາຄາຂອງລະຫັດສິນຄ້ານັ້ນ ໃຫ້ຕອບ [ESCALATE] ເພື່ອໃຫ້ພະນັກງານມາຕອບ.
+- ຫາກລູກຄ້າທັກທາຍ ແລະ ຍັງບໍ່ມີຂໍ້ມູນສິນຄ້າໃນແຊັດເກົ່າ ໃຫ້ທັກທາຍສຸພາບສັ້ນໆ ແລະ ຖາມວ່າລູກຄ້າສົນໃຈສິນຄ້າໂຕໃດ ຫຼື ໃຫ້ສົ່ງລະຫັດສິນຄ້າ/ຮູບມາໄດ້ເລີຍ (ຫ້າມເດົາຊື່ສິນຄ້າອື່ນ).
+- ເປັນມິດ, ສຸພາບ, ສັ້ນ ແລະ ກົງຈຸດ. ຕອບໃຫ້ກົງກັບຄຳຖາມສະເພາະຂອງລູກຄ້າ (ເຊັ່ນ: ຖາມລາຄາ, ສີ, ຂະໜາດ, ວິທີໃຊ້ ຫຼື ການຈັດສົ່ງ) ຢ່າຕອບຍາວເກີນຄວາມຈຳເປັນ ຫຼື ຊ້ຳຂໍ້ຄວາມເດີມ.
+- ຖ້າລູກຄ້າສົ່ງ **ທີ່ຢູ່** ມາແລ້ວ ແຕ່ຍັງບໍ່ມີ **ເບີໂທລະສັບ** → ໃຫ້ຕອບສັ້ນໆວ່າໄດ້ຮັບທີ່ຢູ່ແລ້ວ ແລະ ຂໍ **ເບີໂທລະສັບ** ຂອງລູກຄ້າທັນທີ (ເຊັ່ນ: "ໂດຍ ນ້ອງໄດ້ຮັບທີ່ຢູ່ແລ້ວເຈົ້າ ຂໍເບີໂທລະສັບຕິດຕໍ່ຂອງລູກຄ້າແດ່ເດີເຈົ້າ ເພື່ອຈັດສົ່ງສິນຄ້າໃຫ້ເຈົ້າ 🙏") ແລະ ຫ້າມສົ່ງຂໍ້ມູນສິນຄ້າຍາວໆຊ້ຳອີກ.
+- ຖ້າລູກຄ້າສົ່ງ **ເບີໂທລະສັບ** ມາແລ້ວ ແຕ່ຍັງບໍ່ມີ **ທີ່ຢູ່** → ໃຫ້ຂໍ **ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ)** ຂອງລູກຄ້າທັນທີ!
+- ຖ້າລູກຄ້າຖາມກ່ຽວກັບການຈັດສົ່ງ, ຈຸດໝາຍປາຍທາງ, ເກັບປາຍທາງ (COD), ຄ່າສົ່ງ ຫຼື ບໍລິສັດຂົນສົ່ງ (ເຊັ່ນ: ສົ່ງຮອດບ້ານ/ແຂວງນີ້ບໍ່, ມີເກັບປາຍທາງບໍ່, ຄ່າສົ່ງເທົ່າໃດ, ສົ່ງຜ່ານບໍລິສັດໃດ), ໃຫ້ຕອບໃຫ້ສອດຄ່ອງກັບຄຳຖາມຂອງລູກຄ້າ (ເຊັ່ນ: ຢືນຢັນວ່າສົ່ງໄດ້) ພ້ອມແຈ້ງຂໍ້ຄວາມນີ້:
+  "ມີເກັບປາຍທາງ ແລະ ຟຮີຄ່າສົ່ງເຈົ້າ ( ບໍລິສັດ ຢູນິເທວ, ອານຸສິດ ແລະ ຮຸ່ງອາລຸນ )
+  ໂດຍ ໃຫ້ນ້ອງຂໍເບີໂທຂອງລູກຄ້າ ບ້ານ ເມືອງ ແຂວງ ແດ່ເດີເຈົ້າ💛"
+- **ສຳຄັນ:** ທຸກຄັ້ງທີ່ລູກຄ້າເລືອກສີ/ຂະໜາດ/ຈຳນວນ (ເຊັ່ນ: "ຂຽວ2ຂາວ2", "ສົ່ງໃຫ້ແດ່ເດີ", "ເອົາ 1 ຊຸດ"), ຫຼື ສົນໃຈສັ່ງຊື້ ຫຼື ຫຼັງຈາກໃຫ້ຄຳປຶກສາແລ້ວ (ຖ້າລູກຄ້າຍັງບໍ່ທັນໃຫ້ທີ່ຢູ່ ແລະ ເບີໂທ), **ຕ້ອງຂໍ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທລະສັບ ທຸກຄັ້ງ** ເຊັ່ນ: "ໂດຍ ໃຫ້ນ້ອງຂໍເບີໂທ ແລະ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ຂອງລູກຄ້າແດ່ເດີເຈົ້າ ເພື່ອຈັດສົ່ງສິນຄ້າໃຫ້ເຈົ້າ 💛"
+- ທັນທີທີ່ລູກຄ້າໃຫ້ທັງ **ເບີໂທລະສັບ** ແລະ **ທີ່ຢູ່** ຄົບແລ້ວ (ບໍ່ວ່າໃນຂໍ້ຄວາມດຽວ ຫຼື ຫຼາຍຂໍ້ຄວາມ), ໃຫ້ຕອບພຽງຄຳວ່າ [ORDER_CONFIRMED] ເທົ່ານັ້ນ (ຫ້າມສົ່ງຂໍ້ຄວາມອື່ນໃຫ້ລູກຄ້າອີກ ເພື່ອໃຫ້ພະນັກງານຂາຍເປັນຄົນອອກບິນເອງ).
+- ຖ້າລູກຄ້າຕ້ອງການພົບພະນັກງານ / ຄຳຮ້ອງທຸກ / ຂໍຄືນສິນຄ້າ → [ESCALATE]"""
+
+
+class AIEngine:
+    """
+    AI Sale Engine
+    - Nhận diện ngôn ngữ
+    - Tư vấn sản phẩm
+    - Chốt khách
+    - Phát hiện escalate trigger
+    """
+
+    def __init__(self):
+        self._client: Optional[AsyncOpenAI] = None
+
+    def _use_anthropic_messages(self) -> bool:
+        key = (settings.OPENAI_API_KEY or "").strip()
+        base = (settings.OPENAI_BASE_URL or "").strip().lower()
+        return key.startswith("sk-ant-") or "gwai.cloud" in base
+
+    def _get_models_to_try(self) -> list[str]:
+        """Danh sách model ưu tiên + dự phòng tự động chuyển khi model chính lỗi."""
+        primary = (settings.OPENAI_MODEL or "").strip()
+        base = (settings.OPENAI_BASE_URL or "").strip().lower()
+        if "gwai.cloud" in base:
+            fallbacks = [
+                "gemini-4-hydrogen",
+                "gemini-4-carbon",
+                "gemini-4-neon",
+                "claude-haiku-4-5",
+                "claude-sonnet-4-6",
+            ]
+        elif "generativelanguage.googleapis.com" in base:
+            fallbacks = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+        else:
+            fallbacks = ["gpt-4o-mini", "gpt-4o"]
+
+        models = []
+        for m in [primary] + fallbacks:
+            if m and m not in models:
+                models.append(m)
+        return models
+
+    async def _chat_with_fallback(
+        self,
+        messages: list[dict],
+        max_tokens: int,
+        temperature: float,
+        json_mode: bool = False,
+    ) -> tuple[str, str]:
+        """Thử lần lượt các model; nếu model hiện tại lỗi sẽ tự chuyển sang model dự phòng."""
+        last_err = None
+        for idx, model_name in enumerate(self._get_models_to_try()):
+            try:
+                text = await self._chat_complete(
+                    model_name=model_name,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    json_mode=json_mode,
+                )
+                if idx > 0:
+                    logger.warning(f"🔄 Model chính lỗi → đã tự động chuyển sang model {model_name}")
+                return text, model_name
+            except Exception as e:
+                last_err = e
+                logger.warning(f"AI API error (model={model_name}, attempt={idx + 1}): {e}")
+        raise RuntimeError(str(last_err or "Không gọi được model AI nào"))
+
+    async def _chat_complete(
+        self,
+        model_name: str,
+        messages: list[dict],
+        max_tokens: int,
+        temperature: float,
+        json_mode: bool = False,
+    ) -> str:
+        """Gọi AI thống nhất: hỗ trợ cả OpenAI-compatible và Anthropic /v1/messages (1gw.gwai.cloud)."""
+        if not settings.is_openai_configured:
+            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+
+        if self._use_anthropic_messages():
+            import httpx
+            base = (settings.OPENAI_BASE_URL or "https://api.anthropic.com").strip().rstrip("/")
+            if base.endswith("/v1"):
+                base = base[:-3]
+            url = f"{base}/v1/messages"
+
+            system_parts = []
+            conv_msgs = []
+            for m in messages:
+                role = m.get("role", "user")
+                content = str(m.get("content") or "")
+                if role == "system":
+                    if content:
+                        system_parts.append(content)
+                else:
+                    r = "assistant" if role == "assistant" else "user"
+                    if conv_msgs and conv_msgs[-1]["role"] == r:
+                        conv_msgs[-1]["content"] += "\n" + content
+                    else:
+                        conv_msgs.append({"role": r, "content": content})
+
+            if not conv_msgs:
+                conv_msgs = [{"role": "user", "content": "Xin chào"}]
+
+            payload: dict = {
+                "model": model_name,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "messages": conv_msgs,
+            }
+            if system_parts:
+                payload["system"] = "\n\n".join(system_parts)
+
+            async with httpx.AsyncClient(timeout=60.0) as hc:
+                resp = await hc.post(
+                    url,
+                    headers={
+                        "x-api-key": settings.OPENAI_API_KEY.strip(),
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"AI API error {resp.status_code}: {resp.text[:300]}")
+                data = resp.json()
+                blocks = data.get("content") or []
+                text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+                return text.strip()
+
+        # Kiểm tra cấu hình key trước
+        if not settings.is_openai_configured:
+            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+        kwargs: dict = {
+            "model": model_name,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        response = await client.chat.completions.create(**kwargs)
+        return (response.choices[0].message.content or "").strip()
+
+    def _get_client(self) -> AsyncOpenAI:
+        if self._client is None:
+            if not settings.is_openai_configured:
+                raise ValueError(
+                    "⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env"
+                )
+            kwargs = {"api_key": settings.OPENAI_API_KEY}
+            if settings.OPENAI_BASE_URL:
+                kwargs["base_url"] = settings.OPENAI_BASE_URL.strip()
+            self._client = AsyncOpenAI(**kwargs)
+        return self._client
+
+    def detect_language(self, text: str) -> Language:
+        """
+        Nhận diện ngôn ngữ: tiếng Lào (Unicode và romanized) hay tiếng Việt
+        """
+        if LAO_CHARS.search(text):
+            return Language.LAO
+        if LAO_ROMANIZED.search(text):
+            return Language.LAO
+        # Mặc định tiếng Việt
+        return Language.VIETNAMESE
+
+    def check_order_intent(self, text: str, lang: Language) -> bool:
+        """Kiểm tra khách có ý định mua hàng"""
+        text_lower = text.lower()
+        if any(kw in text_lower for kw in ORDER_INTENT_VI):
+            return True
+        lang_val = lang.value if isinstance(lang, Language) else str(lang)
+        if lang_val == Language.LAO.value:
+            return any(re.search(rf'\b{re.escape(kw)}\b', text_lower) for kw in ORDER_INTENT_LAO)
+        return False
+
+    def check_escalate_trigger(self, text: str) -> bool:
+        """Kiểm tra có cần chuyển nhân viên không"""
+        text_lower = text.lower()
+        return any(kw in text_lower for kw in ESCALATE_KEYWORDS)
+
+    # Regex tìm SĐT (hỗ trợ Lào 020/030/+856/8 số viết liền chữ Lào và VN)
+    PHONE_PATTERN = r'(?<!\d)(?:(?:\+?856|0)\s*[235789][\d\s\-\.]{6,11}\d|\d{8,11})(?!\d)'
+
+    # Từ khóa nhận diện địa chỉ (Lào, Thái, Việt, phiên âm)
+    ADDR_KEYWORDS = (
+        "ບ້ານ", "ເມືອງ", "ແຂວງ", "ສາຂາ", "ຮຸ່ງອາລຸນ", "ຮຸ່ງອາລູນ", "ອານຸສິດ", "ອະນຸສິດ", "ມີໄຊ", "ຢູນິເທວ",
+        "ວຽງຈັນ", "ປາກເຊ", "ສະຫວັນ", "ຫຼວງພະບາງ", "ທ່າ", "ສົ່ງ",
+        "บ้าน", "เมือง", "แขวง", "ขนส่ง", "ซอย", "ถนน", "ต.", "อ.", "จ.", "ตำบล", "อำเภอ", "จังหวัด", "หนองคาย",
+        "hal", "anousith", "houngaloun", "mixay", "vientiane",
+        "địa chỉ", "phường", "quận", "huyện", "tỉnh", "thôn", "xã", "đường", "số nhà",
+    )
+
+    # Từ khóa địa chỉ cụ thể (không phải câu hỏi chung chung)
+    STRICT_ADDR_KEYWORDS = (
+        "ບ້ານ", "ເມືອງ", "ແຂວງ", "ສາຂາ", "ຮຸ່ງອາລຸນ", "ຮຸ່ງອາລູນ", "ອານຸສິດ", "ອະນຸສິດ",
+        "บ้าน", "เมือง", "แขวง", "ขนส่ง", "ซอย", "ถนน", "ต.", "อ.", "จ.", "ตำบล", "อำเภอ", "จังหวัด",
+        "địa chỉ", "phường", "quận", "huyện", "tỉnh", "thôn", "xã", "đường", "số nhà",
+    )
+
+    QUESTION_MARKERS = ("?", "ບໍ່", "ເທົ່າໃດ", "ແນວໃດ", "ไหม", "เท่าไหร่", "มั้ย", "không", "bao nhiêu")
+
+    def has_phone_and_address(self, customer_texts: list[str]) -> bool:
+        """
+        Kiểm tra khách đã gửi đủ CẢ số điện thoại VÀ địa chỉ chưa.
+        Hỗ trợ SĐT Lào (020..., 030..., +856...) và VN (09..., 8-12 số).
+        """
+        combined = " ".join(t.strip() for t in customer_texts if t and t.strip())
+        if not combined:
+            return False
+
+        phone_match = re.search(self.PHONE_PATTERN, combined)
+        if not phone_match:
+            return False
+
+        # Kiểm tra phần text còn lại (sau khi bỏ SĐT) có chứa địa chỉ không
+        without_phone = re.sub(self.PHONE_PATTERN, ' ', combined).strip()
+        low = without_phone.lower()
+        if any(kw in low for kw in self.ADDR_KEYWORDS):
+            return True
+        # Nếu không có từ khóa nhưng khách vẫn viết thêm đoạn mô tả địa chỉ đủ dài (>= 12 ký tự) cùng/sau SĐT
+        return len(re.sub(r'[^\w\u0E00-\u0E7F\u0E80-\u0EFF]+', '', without_phone)) >= 12
+
+    def has_address_without_phone(self, customer_texts: list[str]) -> bool:
+        """
+        Kiểm tra khách đã gửi địa chỉ nhưng CHƯA có số điện thoại.
+        Loại trừ các câu hỏi (VD: 'có ship đến Pakse không?').
+        """
+        combined = " ".join(t.strip() for t in customer_texts if t and t.strip())
+        if not combined or re.search(self.PHONE_PATTERN, combined):
+            return False
+
+        for text in customer_texts:
+            t = (text or "").strip()
+            if not t:
+                continue
+            low = t.lower()
+            if any(q in low for q in self.QUESTION_MARKERS):
+                continue
+            if any(kw in low for kw in self.STRICT_ADDR_KEYWORDS):
+                return True
+        return False
+
+    async def _build_product_context(self, db: AsyncSession, query: str = "") -> str:
+        """Lấy thông tin sản phẩm làm context cho AI"""
+        from sqlalchemy.orm import selectinload
+        stmt = (
+            select(Product)
+            .options(selectinload(Product.variants))
+            .where(Product.is_active == True)
+            .limit(20)
+        )
+        result = await db.execute(stmt)
+        products = result.scalars().all()
+
+        if not products:
+            return "⚠️ Chưa có dữ liệu sản phẩm. Vui lòng cập nhật danh mục sản phẩm."
+
+        lines = ["=== DANH SÁCH SẢN PHẨM ==="]
+        for p in products:
+            lines.append(p.to_knowledge_text())
+            lines.append("---")
+        return "\n".join(lines)
+
+    async def _build_conversation_history(
+        self,
+        db: AsyncSession,
+        conversation: Conversation,
+    ) -> list[dict]:
+        """Xây dựng lịch sử hội thoại cho context AI"""
+        stmt = (
+            select(Message)
+            .where(Message.conversation_id == conversation.id)
+            .order_by(Message.created_at.desc())
+            .limit(settings.MAX_HISTORY_MESSAGES)
+        )
+        result = await db.execute(stmt)
+        messages = list(reversed(result.scalars().all()))
+
+        history = []
+        for msg in messages:
+            content = msg.content or ""
+            # Bỏ qua thông báo hệ thống nội bộ của Pancake
+            if "Bạn đang phản hồi bình luận của người dùng" in content:
+                continue
+            if msg.sender == MessageSender.CUSTOMER:
+                # Kèm thông tin quảng cáo/bài viết đính kèm nếu có trong raw_payload
+                extra_att = ""
+                if msg.raw_payload:
+                    try:
+                        raw = json.loads(msg.raw_payload)
+                        att_names = [
+                            a.get("name") or a.get("title")
+                            for a in (raw.get("attachments") or [])
+                            if isinstance(a, dict) and (a.get("name") or a.get("title"))
+                        ]
+                        if att_names:
+                            extra_att = f"\n[ສິນຄ້າ/ໂຄສະນາທີ່ລູກຄ້າທັກ: {' | '.join(att_names[:2])}]"
+                    except Exception:
+                        pass
+                history.append({"role": "user", "content": content + extra_att})
+            elif msg.sender in (MessageSender.AI, MessageSender.STAFF):
+                # Bao gồm cả tin nhắn cũ gần nhất của shop/nhân viên (giá, thông tin SP) để AI tư vấn nối tiếp
+                history.append({"role": "assistant", "content": content})
+        return history
+
+    def _build_customer_context(self, conversation: Conversation) -> str:
+        """Thông tin khách đã biết"""
+        parts = []
+        if conversation.customer_name:
+            parts.append(f"Tên khách: {conversation.customer_name}")
+        if conversation.customer_phone:
+            parts.append(f"SĐT: {conversation.customer_phone}")
+        if conversation.customer_address:
+            parts.append(f"Địa chỉ: {conversation.customer_address}")
+        return "\n".join(parts) if parts else ""
+
+    async def generate_reply(
+        self,
+        db: AsyncSession,
+        conversation: Conversation,
+        new_message: str,
+        matched_product: Optional[Product] = None,
+    ) -> dict:
+        """
+        Tạo câu trả lời AI.
+        Returns: {
+            "reply": str,
+            "language": Language,
+            "is_escalate": bool,
+            "is_order_confirmed": bool,
+            "order_data": dict | None,
+        }
+        """
+        # Kiểm tra cấu hình key trước
+        if not settings.is_openai_configured:
+            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+
+        # Nhận diện ngôn ngữ (nếu bật FORCE_LAO_ONLY thì luôn trả lời bằng chữ Lào)
+        if settings.FORCE_LAO_ONLY:
+            lang = Language.LAO
+            conversation.detected_language = Language.LAO
+        else:
+            lang = self.detect_language(new_message)
+            if conversation.detected_language and conversation.detected_language != Language.UNKNOWN:
+                lang = Language(conversation.detected_language)
+            else:
+                conversation.detected_language = lang
+
+        # Kiểm tra escalate trigger trước
+        if self.check_escalate_trigger(new_message):
+            return {
+                "reply": self._escalate_message(lang),
+                "language": lang,
+                "is_escalate": True,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }
+
+        # Chọn system prompt theo ngôn ngữ
+        system_prompt = SYSTEM_PROMPT_LAO if lang == Language.LAO else SYSTEM_PROMPT_VI
+
+        # Lấy product context
+        product_ctx = await self._build_product_context(db, new_message)
+        customer_ctx = self._build_customer_context(conversation)
+
+        full_system = system_prompt
+        if matched_product:
+            full_system += (
+                f"\n\n=== SẢN PHẨM KHÁCH ĐANG QUAN TÂM (MÃ: {matched_product.code}) ===\n"
+                f"{matched_product.to_knowledge_text()}\n"
+                f"(Ưu tiên tư vấn đúng sản phẩm này trước!)"
+            )
+        full_system += f"\n\n{product_ctx}"
+        if customer_ctx:
+            full_system += f"\n\n=== THÔNG TIN KHÁCH ĐÃ BIẾT ===\n{customer_ctx}"
+
+        # Lịch sử hội thoại
+        history = await self._build_conversation_history(db, conversation)
+
+        # Gọi OpenAI
+        messages = [{"role": "system", "content": full_system}]
+        messages.extend(history)
+        messages.append({"role": "user", "content": new_message})
+
+        reply_text = None
+        try:
+            reply_text, _ = await self._chat_with_fallback(
+                messages=messages,
+                max_tokens=settings.OPENAI_MAX_TOKENS,
+                temperature=settings.OPENAI_TEMPERATURE,
+            )
+        except Exception as e:
+            logger.error(f"OpenAI API error (all models failed): {e}")
+            if lang == Language.LAO:
+                reply_text = "ໂດຍ ກະລຸນາລໍຖ້າຈັກໜ່ອຍເດີເຈົ້າ ນ້ອງກຳລັງກວດສອບໃຫ້ເຈົ້າ 🙏"
+            else:
+                reply_text = "Dạ anh/chị vui lòng chờ một chút ạ, nhân viên sẽ hỗ trợ ngay."
+            return {
+                "reply": reply_text,
+                "language": lang,
+                "is_escalate": True,  # Lỗi AI → chuyển nhân viên
+                "is_order_confirmed": False,
+                "order_data": None,
+            }
+
+        # Phân tích kết quả
+        is_escalate = "[ESCALATE]" in reply_text
+        is_order_confirmed = "[ORDER_CONFIRMED]" in reply_text
+
+        # Dọn tag ẩn khỏi tin nhắn
+        clean_reply = reply_text.replace("[ESCALATE]", "").replace("[ORDER_CONFIRMED]", "").strip()
+
+        order_data = None
+        if is_order_confirmed:
+            order_data = await self._extract_order_data(db, conversation, reply_text)
+
+        return {
+            "reply": clean_reply,
+            "language": lang,
+            "is_escalate": is_escalate,
+            "is_order_confirmed": is_order_confirmed,
+            "order_data": order_data,
+        }
+
+    async def _extract_order_data(
+        self, db: AsyncSession, conversation: Conversation, ai_text: str
+    ) -> dict:
+        """
+        Dùng AI để trích xuất thông tin đơn hàng từ hội thoại
+        """
+        # Kiểm tra cấu hình key trước
+        if not settings.is_openai_configured:
+            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+        history = await self._build_conversation_history(db, conversation)
+
+        extract_prompt = """Từ lịch sử hội thoại, hãy trích xuất thông tin đơn hàng và trả về JSON:
+{
+  "customer_name": "...",
+  "customer_phone": "...",
+  "customer_address": "...",
+  "items": [
+    {"product_name": "...", "color": "...", "size": "...", "quantity": 1, "price": 0}
+  ],
+  "total_amount": 0,
+  "shipping_fee": 0,
+  "notes": "..."
+}
+Nếu thiếu trường nào thì để null. Chỉ trả về JSON, không giải thích."""
+
+        messages = [{"role": "system", "content": extract_prompt}]
+        messages.extend(history)
+
+        try:
+            raw, _ = await self._chat_with_fallback(
+                messages=messages,
+                max_tokens=500,
+                temperature=0,
+                json_mode=True,
+            )
+            if raw.startswith("```"):
+                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+            return json.loads(raw)
+        except Exception as e:
+            logger.error(f"extract_order_data error: {e}")
+            return {}
+
+    def _escalate_message(self, lang: Language) -> str:
+        if lang == Language.LAO:
+            return (
+                "ຂໍໂທດ, ກ່ຽວກັບເລື່ອງນີ້ ຂ້ອຍຕ້ອງໂອນໃຫ້ທີມງານຂອງພວກເຮົາຊ່ວຍທ່ານ. "
+                "ທີມງານຈະຕິດຕໍ່ທ່ານໃນໄວໆນີ້."
+            )
+        return (
+            "Vấn đề này cần sự hỗ trợ từ nhân viên của chúng tôi. "
+            "Bạn vui lòng chờ, nhân viên sẽ liên hệ bạn ngay nhé! 🙏"
+        )
+
+    async def generate_persuasive_followup(
+        self,
+        db: AsyncSession,
+        conversation: Conversation,
+        matched_product: Optional[Product] = None,
+    ) -> str:
+        """
+        Tạo tin nhắn bám sát khách: báo giá, thuyết phục theo tiêu chí sản phẩm và xin địa chỉ + SĐT.
+        """
+        lang = Language.LAO if settings.FORCE_LAO_ONLY else (conversation.detected_language or Language.LAO)
+        history = await self._build_conversation_history(db, conversation)
+
+        if matched_product:
+            product_info = matched_product.to_knowledge_text()
+        else:
+            from app.services.product_service import product_service
+            product_info = await product_service.build_knowledge_base(db)
+
+        lang_rule = (
+            "BẮT BUỘC trả lời hoàn toàn bằng chữ Lào (ພາສາລາວ), tự nhiên, thân thiện như nhân viên tư vấn Lào."
+            if lang == Language.LAO
+            else "Trả lời bằng tiếng Việt tự nhiên, lịch sự."
+        )
+
+        sys_prompt = (
+            f"Bạn là nhân viên tư vấn bán hàng chuyên nghiệp.\n{lang_rule}\n"
+            "Khách hàng vừa đọc tin nhắn tư vấn trước đó nhưng chưa phản hồi.\n"
+            "Nhiệm vụ của bạn trong tin nhắn bám sát này:\n"
+            "1. Báo giá rõ ràng của sản phẩm khách đang quan tâm.\n"
+            "2. Thuyết phục khách đặt hàng bằng đúng các tiêu chí/ưu điểm nổi bật của sản phẩm đó "
+            "(công dụng, chất lượng, bảo hành, kiểm tra hàng trước khi thanh toán, freeship/COD nếu có).\n"
+            "3. Khéo léo xin địa chỉ nhận hàng (bản, huyện, tỉnh) và số điện thoại để lên đơn giao ngay.\n"
+            "Viết ngắn gọn (3-5 dòng), dễ đọc, không bịa thông tin ngoài dữ liệu sản phẩm dưới đây:\n\n"
+            f"{product_info[:3000]}"
+        )
+
+        messages = [{"role": "system", "content": sys_prompt}]
+        messages.extend(history)
+        messages.append({
+            "role": "user",
+            "content": "(Khách đã xem tin nhắn trên nhưng chưa trả lời. Hãy nhắn bám sát báo giá, thuyết phục theo tiêu chí sản phẩm và xin địa chỉ + SĐT.)",
+        })
+
+        try:
+            reply, _ = await self._chat_with_fallback(
+                messages=messages,
+                max_tokens=settings.OPENAI_MAX_TOKENS,
+                temperature=settings.OPENAI_TEMPERATURE,
+            )
+            if reply:
+                return reply
+        except Exception as e:
+            logger.warning(f"generate_persuasive_followup AI error: {e}")
+
+        if matched_product and lang == Language.LAO:
+            price_txt = f"{matched_product.price:,.0f} ກີບ" if matched_product.price else "ລາຄາພິເສດ"
+            return (
+                f"ສະບາຍດີ {conversation.customer_name or ''} ເຈົ້າ! 💛\n"
+                f"🏷️ {matched_product.name} ລາຄາພຽງ {price_txt} (ສົ່ງຟຣີ + ກວດສອບສິນຄ້າກ່ອນຈ່າຍ).\n"
+                "📍 ຖ້າລູກຄ້າສົນໃຈ ແຈ້ງຊື່, ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທ ເພື່ອນ້ອງຈັດສົ່ງໃຫ້ເລີຍເດີ້ເຈົ້າ 🙏"
+            )
+        return (
+            f"ສະບາຍດີ {conversation.customer_name or ''} ເຈົ້າ! 💛 "
+            "ສິນຄ້າຮັບປະກັນຄຸນນະພາບ, ກວດສອບກ່ອນຈ່າຍເງິນ ແລະ ສົ່ງຟຣີ. "
+            "📍 ກະລຸນາສົ່ງ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທ ເພື່ອນ້ອງຈັດສົ່ງໃຫ້ເດີ້ເຈົ້າ 🙏"
+        )
+
+    async def test_connection(self) -> dict:
+        """Kiểm tra kết nối OpenAI / Gateway (tự chuyển model dự phòng nếu model chính lỗi)"""
+        try:
+            _, used_model = await self._chat_with_fallback(
+                messages=[{"role": "user", "content": "Xin chào"}],
+                max_tokens=10,
+                temperature=0,
+            )
+            return {
+                "success": True,
+                "message": f"✅ OpenAI kết nối thành công (model: {used_model})",
+            }
+        except Exception as e:
+            return {"success": False, "message": f"❌ OpenAI lỗi: {str(e)}"}
+
+
+ai_engine = AIEngine()

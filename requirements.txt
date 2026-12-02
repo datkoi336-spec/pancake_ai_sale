@@ -1,0 +1,35 @@
+# Pancake AI Sale - Python Dependencies
+# Cài đặt: pip install -r requirements.txt
+
+# ── Core Framework ────────────────────────────────────────────────────
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+python-multipart==0.0.12
+pydantic==2.10.3
+pydantic-settings==2.6.1
+
+# ── Database ──────────────────────────────────────────────────────────
+sqlalchemy==2.0.36
+aiosqlite==0.20.0
+# PostgreSQL (bỏ comment khi dùng PostgreSQL)
+# asyncpg==0.30.0
+# psycopg2-binary==2.9.10
+
+# ── HTTP Client ───────────────────────────────────────────────────────
+httpx==0.28.0
+
+# ── OpenAI ────────────────────────────────────────────────────────────
+openai==1.57.2
+
+# ── Environment & Config ──────────────────────────────────────────────
+python-dotenv==1.0.1
+
+# ── Testing ───────────────────────────────────────────────────────────
+pytest==8.3.4
+pytest-asyncio==0.24.0
+pytest-cov==6.0.0
+
+# ── Utilities ─────────────────────────────────────────────────────────
+# CSV/Excel import & Ed25519 license verification
+openpyxl==3.1.5
+cryptography==50.0.2

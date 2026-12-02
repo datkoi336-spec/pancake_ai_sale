@@ -1,0 +1,70 @@
+"""
+API Routes: Webhook nhận tin nhắn từ Pancake
+"""
+import json
+import logging
+from fastapi import APIRouter, Request, HTTPException, Depends, BackgroundTasks
+from sqlalchemy.ext.asyncio import AsyncSession
+from app.database import get_db
+from app.config import get_settings
+from app.services.pancake_inbox import pancake_inbox
+from app.services.conversation_service import conversation_service
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+router = APIRouter(prefix="/webhook", tags=["Webhook"])
+
+
+@router.post("/pancake")
+async def pancake_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Nhận webhook từ Pancake (pages.fm)
+    Pancake gửi POST khi có tin nhắn mới
+    """
+    # Xác minh chữ ký
+    signature = request.headers.get("X-Webhook-Secret") or request.headers.get("X-Signature", "")
+    body = await request.body()
+
+    if settings.PANCAKE_WEBHOOK_SECRET:
+        if not pancake_inbox.verify_webhook_signature(body, signature):
+            logger.warning("Webhook signature không hợp lệ - từ chối")
+            raise HTTPException(status_code=403, detail="Invalid webhook signature")
+
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    logger.debug(f"Webhook nhận: {payload.get('type', 'unknown')}")
+
+    # Parse payload
+    parsed = pancake_inbox.parse_webhook_payload(payload)
+    conv_id = parsed.get("conversation_id")
+    if not conv_id:
+        return {"ok": True, "note": "no conversation_id"}
+
+    # Xử lý nền để trả về 200 nhanh
+    background_tasks.add_task(
+        conversation_service.process_incoming_message,
+        db=db,
+        pancake_conversation_id=conv_id,
+        page_id=settings.PANCAKE_PAGE_ID,
+        message_text=parsed.get("message", ""),
+        sender_type=parsed.get("sender_type", "system"),
+        sender_name=parsed.get("sender_name"),
+        customer_fb_id=parsed.get("customer_fb_id"),
+        pancake_message_id=parsed.get("message_id"),
+        raw_payload=payload,
+        attachment_text=parsed.get("attachment_text", ""),
+    )
+
+    return {"ok": True}
+
+
+@router.get("/health")
+async def webhook_health():
+    return {"status": "ok", "webhook": "active"}

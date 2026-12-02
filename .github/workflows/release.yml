@@ -1,0 +1,64 @@
+name: Release Pancake AI Sale
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number (e.g. 1.0.1)'
+        required: true
+      changelog:
+        description: 'Release changelog'
+        required: false
+        default: 'Automated release'
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Auto-Update & Core Tests
+        run: |
+          python -m pytest tests/test_auto_update.py -v --tb=short
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ github.event.inputs.version }}".TrimStart('v')
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart('v')
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Package & Sign Release
+        env:
+          RELEASE_PRIVATE_KEY_PEM: ${{ secrets.RELEASE_PRIVATE_KEY_PEM }}
+        run: |
+          python release.py --version "${{ steps.ver.outputs.version }}" --changelog "${{ github.event.inputs.changelog || github.ref_name }}" --owner "${{ github.repository_owner }}" --repo "${{ github.event.repository.name }}" --skip-tests --no-notify
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Pancake AI Sale v${{ steps.ver.outputs.version }}
+          body: ${{ github.event.inputs.changelog || 'Automated release' }}
+          files: |
+            dist/pancake_ai_sale-v${{ steps.ver.outputs.version }}.zip
+            version.json

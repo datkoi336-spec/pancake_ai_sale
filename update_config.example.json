@@ -1,0 +1,21 @@
+{
+  "machine_id": "",
+  "machine_name": "",
+  "github_owner": "YOUR_GITHUB_USER",
+  "github_repo": "pancake_ai_sale",
+  "github_branch": "main",
+  "version_url": "https://raw.githubusercontent.com/YOUR_GITHUB_USER/pancake_ai_sale/main/version.json",
+  "check_interval_seconds": 300,
+  "app_host": "127.0.0.1",
+  "app_port": 8000,
+  "health_endpoint": "/health",
+  "auto_restart": true,
+  "headless_app": false,
+  "require_signature": true,
+  "public_key_b64": "PEtySk9WG22QeFbQ7qzKVwPwICy7SANdi/BkOG5OUX4=",
+  "telegram_notify": true,
+  "max_backups": 5,
+  "offline_threshold_seconds": 900,
+  "status_report_url": "",
+  "status_report_token": ""
+}
