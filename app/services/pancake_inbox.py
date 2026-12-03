@@ -405,6 +405,24 @@ class PancakeInboxService:
                 comment = att.get("comment") or {}
                 if isinstance(comment, dict) and comment.get("content"):
                     att_parts.append(str(comment["content"]))
+                # Đảm bảo tin nhắn chỉ có ảnh hoặc chỉ có ghi âm (không có text) không bị bỏ qua
+                att_type = str(att.get("type") or "").lower()
+                att_mime = str(att.get("mime_type") or "").lower()
+                att_url = str(
+                    att.get("url")
+                    or att.get("file_url")
+                    or (att.get("image_data") or {}).get("url")
+                    or (att.get("payload") or {}).get("url")
+                    or ""
+                ).lower()
+                if "audio" in att_type or att_mime.startswith("audio/") or any(
+                    ext in att_url for ext in ("audioclip", ".ogg", ".mp3", ".m4a", ".wav", ".aac")
+                ):
+                    att_parts.append("[Ghi âm]")
+                elif att_type in ("image", "photo") or att_mime.startswith("image/") or any(
+                    ext in att_url for ext in (".jpg", ".jpeg", ".png", ".webp")
+                ):
+                    att_parts.append("[Hình ảnh]")
             result["attachment_text"] = "\n".join(att_parts)
 
         # Phân loại người gửi (Pancake dùng role/type hoặc so sánh sender.id với page_id)

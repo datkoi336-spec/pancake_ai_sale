@@ -56,6 +56,7 @@ class Settings(BaseSettings):
 
     # ── Webhook bảo mật ──────────────────────────────────────────────────
     PANCAKE_WEBHOOK_SECRET: str = ""
+    FACEBOOK_PAGE_ACCESS_TOKEN: str = ""
 
     # ── OpenAI / Gemini (OpenAI-compatible) ──────────────────────────────
     # Lấy từ: platform.openai.com hoặc aistudio.google.com/apikey

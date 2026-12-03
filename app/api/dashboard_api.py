@@ -415,23 +415,36 @@ async def save_system_config(data: dict, _=Depends(verify_auth)):
 # ── System ────────────────────────────────────────────────────────────────────
 @router.get("/system/status")
 async def system_status(db: AsyncSession = Depends(get_db), _=Depends(verify_auth)):
-    """Trạng thái các dịch vụ"""
+    """Trạng thái các dịch vụ, Follow-up & Khung giờ hoạt động"""
+    from app.services.followup_service import followup_service
+    from app.services.comment_service import comment_service
+
     pancake_status = await pancake_inbox.test_connection()
     openai_status = await ai_engine.test_connection()
     telegram_status = await telegram_service.test_connection()
 
     missing = settings.get_missing_configs()
-    pf_row = (
-        await db.execute(select(AppSetting).where(AppSetting.key == "persistent_follow_enabled"))
-    ).scalar_one_or_none()
-    persistent_follow_enabled = True if pf_row is None else (pf_row.value or "").lower() == "true"
+    fu_cfg = await followup_service.get_settings(db)
+    in_sched, sched_msg = followup_service.is_within_schedule(None, fu_cfg)
+    queued_count = await followup_service.count_queued_followups(db)
+    sent_today = await followup_service.count_today_followups(db)
+    cm_cfg = await comment_service.get_settings(db)
 
     return {
         "pancake": pancake_status,
         "openai": openai_status,
         "telegram": telegram_status,
         "ai_enabled_global": settings.AI_ENABLED_GLOBAL,
-        "persistent_follow_enabled": persistent_follow_enabled,
+        "followup_enabled": fu_cfg["enabled"],
+        "schedule_enabled": fu_cfg["schedule_enabled"],
+        "schedule_in_window": in_sched,
+        "schedule_status": sched_msg,
+        "schedule_start": fu_cfg["schedule_start"],
+        "schedule_end": fu_cfg["schedule_end"],
+        "schedule_days": fu_cfg["schedule_days"],
+        "queued_followups": queued_count,
+        "sent_today_followups": sent_today,
+        "comments_enabled": cm_cfg["enabled"],
         "missing_configs": missing,
         "app_version": settings.APP_VERSION,
     }
@@ -440,30 +453,10 @@ async def system_status(db: AsyncSession = Depends(get_db), _=Depends(verify_aut
 @router.post("/system/toggle-ai-global")
 async def toggle_ai_global(_=Depends(verify_auth)):
     """Bật/tắt AI toàn hệ thống"""
-    # Thay đổi runtime setting (sẽ mất khi restart)
     settings.AI_ENABLED_GLOBAL = not settings.AI_ENABLED_GLOBAL
     return {
         "ai_enabled_global": settings.AI_ENABLED_GLOBAL,
         "message": f"AI {'đã bật' if settings.AI_ENABLED_GLOBAL else 'đã tắt'} toàn hệ thống",
-    }
-
-
-@router.post("/system/toggle-persistent-follow")
-async def toggle_persistent_follow(db: AsyncSession = Depends(get_db), _=Depends(verify_auth)):
-    """Bật/tắt chế độ bám sát khách (đã đọc >15s tự báo giá & xin địa chỉ)"""
-    row = (
-        await db.execute(select(AppSetting).where(AppSetting.key == "persistent_follow_enabled"))
-    ).scalar_one_or_none()
-    current = True if row is None else (row.value or "").lower() == "true"
-    new_val = not current
-    if row is None:
-        db.add(AppSetting(key="persistent_follow_enabled", value="true" if new_val else "false"))
-    else:
-        row.value = "true" if new_val else "false"
-    await db.commit()
-    return {
-        "persistent_follow_enabled": new_val,
-        "message": f"Chế độ bám sát khách {'đã bật' if new_val else 'đã tắt'}",
     }
 
 
@@ -472,11 +465,21 @@ async def get_followup_settings(
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
-    """Lấy cấu hình chat lại khách cũ trong ngày"""
+    """Lấy cấu hình Follow-up 3 mốc, Khung giờ hoạt động & Lịch sử"""
     from app.services.followup_service import followup_service
     cfg = await followup_service.get_settings(db)
+    in_sched, sched_msg = followup_service.is_within_schedule(None, cfg)
     sent_today = await followup_service.count_today_followups(db)
-    return {**cfg, "sent_today": sent_today}
+    queued_count = await followup_service.count_queued_followups(db)
+    history = await followup_service.get_followup_history(db, limit=30)
+    return {
+        **cfg,
+        "in_schedule": in_sched,
+        "schedule_status": sched_msg,
+        "sent_today": sent_today,
+        "queued_count": queued_count,
+        "history": history,
+    }
 
 
 @router.put("/system/followup-settings")
@@ -485,19 +488,19 @@ async def update_followup_settings(
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
-    """Cập nhật bật/tắt, thời gian chờ và câu chat lại khách cũ trong ngày"""
+    """Cập nhật cấu hình Follow-up 3 mốc & Khung giờ hoạt động"""
     from app.services.followup_service import followup_service
-    saved = await followup_service.save_settings(
-        db,
-        enabled=bool(body.get("enabled", False)),
-        delay_minutes=int(body.get("delay_minutes", 60)),
-        message=str(body.get("message", "")),
-    )
+    saved = await followup_service.save_settings(db, body)
+    in_sched, sched_msg = followup_service.is_within_schedule(None, saved)
     sent_today = await followup_service.count_today_followups(db)
+    queued_count = await followup_service.count_queued_followups(db)
     return {
         **saved,
+        "in_schedule": in_sched,
+        "schedule_status": sched_msg,
         "sent_today": sent_today,
-        "message_status": "Đã lưu cấu hình chat lại khách cũ",
+        "queued_count": queued_count,
+        "message_status": "Đã lưu cấu hình Follow-up & Khung giờ hoạt động",
     }
 
 
@@ -506,11 +509,37 @@ async def run_followup_now(
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
-    """Chạy kiểm tra và gửi ngay 1 lượt cho khách cũ đủ điều kiện trong ngày"""
+    """Chạy kiểm tra và gửi ngay 1 lượt Follow-up"""
     from app.services.followup_service import followup_service
-    sent = await followup_service.run_daily_followup(db, force=True)
+    sent = await followup_service.run_followups(db, force=True)
     sent_today = await followup_service.count_today_followups(db)
-    return {"sent_now": sent, "sent_today": sent_today}
+    queued_count = await followup_service.count_queued_followups(db)
+    return {"sent_now": sent, "sent_today": sent_today, "queued_count": queued_count}
+
+
+@router.get("/system/comment-settings")
+async def get_comment_settings(db: AsyncSession = Depends(get_db), _=Depends(verify_auth)):
+    from app.services.comment_service import comment_service
+    cfg = await comment_service.get_settings(db)
+    history = await comment_service.get_history(db, limit=25)
+    return {**cfg, "history": history}
+
+
+@router.put("/system/comment-settings")
+async def update_comment_settings(body: dict, db: AsyncSession = Depends(get_db), _=Depends(verify_auth)):
+    from app.services.comment_service import comment_service
+    saved = await comment_service.save_settings(
+        db,
+        enabled=bool(body.get("enabled", False)),
+        facebook_token=body.get("facebook_token"),
+    )
+    return {**saved, "message": "Đã lưu cấu hình trả lời bình luận Facebook"}
+
+
+@router.get("/system/comment-check-permissions")
+async def check_comment_permissions(db: AsyncSession = Depends(get_db), _=Depends(verify_auth)):
+    from app.services.comment_service import comment_service
+    return await comment_service.check_facebook_permissions(db)
 
 
 @router.get("/logs")

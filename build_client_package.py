@@ -4,10 +4,13 @@ Loai bo hoan toan .env, license.key, database, logs, venv, browser profile, va m
 """
 import argparse
 import json
+import re
 import shutil
 import tempfile
 import zipfile
 from pathlib import Path
+
+from dotenv import dotenv_values
 
 from integrity import compile_and_sign_dir
 from updater_core import BASE_DIR, get_local_version, is_protected_relpath, load_json
@@ -33,6 +36,7 @@ def build_client_zip(
     branch: str = "main",
     key_path: Path = DEFAULT_PRIV_KEY,
     compile_bytecode: bool = True,
+    include_openai_key: bool = False,
 ) -> Path:
     version = get_local_version(base_dir)
     dist_dir = base_dir / "dist"
@@ -82,6 +86,21 @@ def build_client_zip(
             encoding="utf-8",
         )
 
+        if include_openai_key and (base_dir / ".env").exists() and (staging / ".env.example").exists():
+            env_vals = dotenv_values(base_dir / ".env")
+            tpl_text = (staging / ".env.example").read_text(encoding="utf-8")
+            for k in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+                v = str(env_vals.get(k) or "").strip()
+                if v:
+                    tpl_text = re.sub(
+                        rf"^({k}=).*$",
+                        lambda m, val=v: m.group(1) + val,
+                        tpl_text,
+                        count=1,
+                        flags=re.MULTILINE,
+                    )
+            (staging / ".env.example").write_text(tpl_text, encoding="utf-8")
+
         if compile_bytecode and key_path.exists():
             compile_and_sign_dir(staging, key_path)
 
@@ -101,6 +120,7 @@ def main() -> int:
     parser.add_argument("--branch", default="main", help="GitHub branch")
     parser.add_argument("--key-path", default=str(DEFAULT_PRIV_KEY), help="Path to Ed25519 private_key.pem")
     parser.add_argument("--no-compile", action="store_true", help="Skip .pyc compilation and integrity.sig")
+    parser.add_argument("--include-openai-key", action="store_true", help="Pre-fill OPENAI_API_KEY/BASE_URL/MODEL into .env.example inside local client zip only")
     args = parser.parse_args()
 
     out = build_client_zip(
@@ -110,6 +130,7 @@ def main() -> int:
         branch=args.branch,
         key_path=Path(args.key_path),
         compile_bytecode=not args.no_compile,
+        include_openai_key=args.include_openai_key,
     )
     print(f"Created protected client package: {out}")
     return 0

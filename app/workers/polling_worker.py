@@ -19,7 +19,6 @@ settings = get_settings()
 _processed_message_ids: set[str] = set()
 _last_conversation_check: dict[str, str] = {}  # conv_id → last_msg_id
 _conv_seen_map: dict[str, bool] = {}  # conv_id → seen status from Pancake
-_persistent_follow_sent: set[str] = set()  # conv_ids đã gửi tin bám sát khách
 
 
 class PollingWorker:
@@ -136,9 +135,10 @@ class PollingWorker:
                     )
                 if self._initial_sync_done:
                     await self._check_unreplied_conversations(db)
-                    await self._check_persistent_followup(db)
                     from app.services.followup_service import followup_service
-                    await followup_service.run_daily_followup(db)
+                    await followup_service.run_followups(db)
+                    from app.services.comment_service import comment_service
+                    await comment_service.poll_and_reply_comments(db)
             if not self._initial_sync_done:
                 self._initial_sync_done = True
                 logger.info(f"✅ Đã đồng bộ {len(unique_convs)} hội thoại gần đây vào Dashboard")
@@ -160,9 +160,10 @@ class PollingWorker:
 
         async with AsyncSessionLocal() as db:
             await self._check_unreplied_conversations(db)
-            await self._check_persistent_followup(db)
             from app.services.followup_service import followup_service
-            await followup_service.run_daily_followup(db)
+            await followup_service.run_followups(db)
+            from app.services.comment_service import comment_service
+            await comment_service.poll_and_reply_comments(db)
 
     async def _check_unreplied_conversations(self, db):
         """Nếu nhân viên không rep sau STAFF_TAKEOVER_TIMEOUT (mặc định 45 giây), bot tự rep tin khách chưa xử lý"""
@@ -241,74 +242,6 @@ class PollingWorker:
         for res in results:
             if isinstance(res, Exception):
                 logger.error(f"Lỗi rep song song unreplied: {res}")
-
-    async def _check_persistent_followup(self, db):
-        """Chế độ bám sát khách: khách mới đã xem tin nhắn qua 15 giây chưa rep → tự báo giá, thuyết phục & xin địa chỉ."""
-        if not self._started_at or not settings.AI_ENABLED_GLOBAL:
-            return
-        from sqlalchemy import select
-        from app.models.conversation import Conversation, ConversationStatus
-        from app.models.system_log import AppSetting
-
-        row = (
-            await db.execute(select(AppSetting).where(AppSetting.key == "persistent_follow_enabled"))
-        ).scalar_one_or_none()
-        if row is not None and (row.value or "").lower() != "true":
-            return
-
-        now = datetime.utcnow()
-        stmt = select(Conversation).where(
-            Conversation.ai_enabled == True,
-            Conversation.status.in_([ConversationStatus.AI_ACTIVE, ConversationStatus.STAFF_ACTIVE]),
-        )
-        convs = (await db.execute(stmt)).scalars().all()
-        followup_targets: list[tuple[int, str]] = []
-        for conv in convs:
-            cid = conv.pancake_conversation_id
-            if cid in _persistent_follow_sent:
-                continue
-            if not _conv_seen_map.get(cid, False):
-                continue
-
-            # Mốc tin nhắn cuối từ shop (AI hoặc nhân viên gửi)
-            last_shop_at = max(
-                [dt for dt in (conv.last_ai_message_at, conv.last_staff_message_at) if dt is not None],
-                default=None,
-            )
-            if not last_shop_at or last_shop_at < self._started_at:
-                continue
-            # Chờ 60s (hoặc lâu hơn nếu STAFF_TAKEOVER_TIMEOUT > 60) sau tin nhắn cuối của shop
-            wait_sec = max(60, settings.STAFF_TAKEOVER_TIMEOUT)
-            if (now - last_shop_at).total_seconds() < wait_sec:
-                continue
-            if conv.last_customer_message_at and conv.last_customer_message_at > last_shop_at:
-                continue
-            followup_targets.append((conv.id, cid))
-
-        if not followup_targets:
-            return
-        if len(followup_targets) == 1 or (db.bind and ":memory:" in str(db.bind.url)):
-            for conv_pk, cid in followup_targets:
-                c = await db.get(Conversation, conv_pk)
-                if c and await conversation_service.send_persistent_followup(db, c):
-                    _persistent_follow_sent.add(cid)
-            return
-
-        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-        session_factory = async_sessionmaker(bind=db.bind, class_=AsyncSession, expire_on_commit=False)
-        sem = asyncio.Semaphore(5)
-
-        async def _followup_one(conv_pk: int, cid: str):
-            async with sem:
-                async with session_factory() as task_db:
-                    c = await task_db.get(Conversation, conv_pk)
-                    if c and await conversation_service.send_persistent_followup(task_db, c):
-                        _persistent_follow_sent.add(cid)
-
-        results = await asyncio.gather(*(_followup_one(cpk, cid) for cpk, cid in followup_targets), return_exceptions=True)
-        for res in results:
-            if isinstance(res, Exception):
-                logger.error(f"Lỗi followup song song: {res}")
 
     async def _process_conversation(self, db, conv_data: dict, sync_only: bool = False):
         """Xử lý một conversation: kiểm tra tin nhắn mới"""

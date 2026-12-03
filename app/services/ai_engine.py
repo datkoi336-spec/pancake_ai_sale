@@ -276,6 +276,13 @@ class AIEngine:
 
     # Regex tìm SĐT (hỗ trợ Lào 020/030/+856/8 số viết liền chữ Lào và VN)
     PHONE_PATTERN = r'(?<!\d)(?:(?:\+?856|0)\s*[235789][\d\s\-\.]{6,11}\d|\d{8,11})(?!\d)'
+    REAL_PHONE_PATTERN = r'(?<!\d)(?:\+?856[\s\-\.]*|0)(?:20|30|[35789]\d)[\s\-\.]?\d{3,4}[\s\-\.]?\d{3,5}(?!\d)'
+
+    @classmethod
+    def has_real_phone(cls, text: str) -> bool:
+        """Kiểm tra có số điện thoại thật (bỏ qua URL/link ảnh) trong văn bản."""
+        clean = re.sub(r'https?://\S+', ' ', text or '')
+        return bool(re.search(cls.REAL_PHONE_PATTERN, clean))
 
     # Từ khóa nhận diện địa chỉ (Lào, Thái, Việt, phiên âm)
     ADDR_KEYWORDS = (
@@ -652,6 +659,146 @@ Nếu thiếu trường nào thì để null. Chỉ trả về JSON, không gi�
             }
         except Exception as e:
             return {"success": False, "message": f"❌ OpenAI lỗi: {str(e)}"}
+
+    async def analyze_customer_image(
+        self,
+        db: AsyncSession,
+        conversation: Conversation,
+        image_urls: list[str],
+        customer_question: str = "",
+    ) -> str:
+        """
+        Phân tích hình ảnh khách gửi (Vision + OCR):
+        - Nhận diện sản phẩm, màu sắc, mẫu mã, đọc chữ trong ảnh.
+        - Hiểu câu hỏi kèm theo và trả lời bằng tiếng Lào.
+        - Nếu không rõ/không nhận diện được thì hỏi lại khách, không tự suy đoán.
+        """
+        if not settings.is_openai_configured or not image_urls:
+            return (
+                "ຂໍໂທດເຈົ້າ ນ້ອງຍັງບໍ່ສາມາດເບິ່ງຮູບໄດ້ຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍບອກຊື່ ຫຼື ລະຫັດສິນຄ້າທີ່ສົນໃຈໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
+            )
+
+        import base64
+        product_ctx = await self._build_product_context(db, customer_question)
+        content_blocks: list[dict] = [
+            {
+                "type": "text",
+                "text": (
+                    "Bạn là nhân viên tư vấn bán hàng chuyên nghiệp. Khách hàng vừa gửi hình ảnh.\n"
+                    f"Danh sách sản phẩm của shop:\n{product_ctx}\n\n"
+                    f"Câu hỏi kèm theo của khách: {customer_question or '(Khách chỉ gửi ảnh, không kèm chữ)'}\n\n"
+                    "Yêu cầu bắt buộc:\n"
+                    "1. Quan sát kỹ ảnh: nhận diện sản phẩm, màu sắc, mẫu mã và đọc mọi chữ/mã số/giá trong ảnh (OCR).\n"
+                    "2. Đối chiếu với danh sách sản phẩm của shop ở trên nếu khớp.\n"
+                    "3. Trả lời khách hàng HOÀN TOÀN BẰNG TIẾNG LÀO tự nhiên, lịch sự.\n"
+                    "4. Nếu ảnh bị mờ, tối, thiếu thông tin hoặc không chắc chắn sản phẩm nào: TUYỆT ĐỐI KHÔNG tự suy đoán, hãy lịch sự hỏi lại khách bằng tiếng Lào để khách gửi ảnh rõ hơn hoặc cho biết tên/mã sản phẩm."
+                ),
+            }
+        ]
+
+        async with httpx.AsyncClient(timeout=15.0) as hc:
+            for url in image_urls[:2]:
+                img_ref = url
+                try:
+                    resp = await hc.get(url)
+                    if resp.status_code == 200 and resp.content:
+                        ctype = (resp.headers.get("content-type") or "image/jpeg").split(";")[0].strip()
+                        b64 = base64.b64encode(resp.content).decode("ascii")
+                        img_ref = f"data:{ctype};base64,{b64}"
+                except Exception:
+                    pass
+                content_blocks.append({"type": "image_url", "image_url": {"url": img_ref}})
+
+        try:
+            reply, _ = await self._chat_with_fallback(
+                messages=[{"role": "user", "content": content_blocks}],
+                max_tokens=settings.OPENAI_MAX_TOKENS,
+                temperature=0.4,
+            )
+            if reply:
+                return reply
+        except Exception as e:
+            logger.warning(f"analyze_customer_image error: {e}")
+
+        return (
+            "ຂໍໂທດເຈົ້າ ຮູບພາບບໍ່ຄ່ອຍຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍສົ່ງຮູບທີ່ຊັດເຈນກວ່ານີ້ ຫຼື ແຈ້ງຊື່/ລະຫັດສິນຄ້າໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
+        )
+
+    async def transcribe_audio(self, audio_url: str) -> str:
+        """
+        Chuyển tin nhắn thoại (Lào / Thái / Việt) thành văn bản bằng Speech-to-Text.
+        Trả về chuỗi rỗng nếu không nghe rõ hoặc API không hỗ trợ.
+        """
+        if not settings.is_openai_configured or not audio_url:
+            return ""
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as hc:
+                resp = await hc.get(audio_url)
+                if resp.status_code != 200 or not resp.content:
+                    return ""
+                audio_bytes = resp.content
+                ctype = (resp.headers.get("content-type") or "").lower()
+        except Exception as e:
+            logger.warning(f"Download audio failed: {e}")
+            return ""
+
+        ext = "mp3"
+        if "ogg" in ctype or ".ogg" in audio_url.lower():
+            ext = "ogg"
+        elif "wav" in ctype or ".wav" in audio_url.lower():
+            ext = "wav"
+        elif "m4a" in ctype or ".m4a" in audio_url.lower():
+            ext = "m4a"
+        elif "mp4" in ctype or ".mp4" in audio_url.lower():
+            ext = "mp4"
+
+        # 1. Thử OpenAI Whisper (/audio/transcriptions)
+        try:
+            import io
+            client = self._get_client()
+            bio = io.BytesIO(audio_bytes)
+            bio.name = f"voice.{ext}"
+            tr = await client.audio.transcriptions.create(
+                model="whisper-1",
+                file=bio,
+            )
+            text = (getattr(tr, "text", None) or "").strip()
+            if text:
+                return text
+        except Exception as e:
+            logger.debug(f"Whisper transcription fallback: {e}")
+
+        # 2. Fallback: thử gửi audio base64 qua chat completions nếu gateway hỗ trợ Gemini audio
+        try:
+            import base64
+            b64 = base64.b64encode(audio_bytes).decode("ascii")
+            reply, _ = await self._chat_with_fallback(
+                messages=[{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Hãy nghe đoạn ghi âm tiếng Lào/Thái/Việt này và chép lại chính xác nội dung khách nói. "
+                                "Nếu không nghe rõ hoặc chỉ có tạp âm, chỉ trả lời đúng chữ: UNCLEAR"
+                            ),
+                        },
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": b64, "format": ext},
+                        },
+                    ],
+                }],
+                max_tokens=300,
+                temperature=0,
+            )
+            clean = (reply or "").strip()
+            if clean and "UNCLEAR" not in clean.upper():
+                return clean
+        except Exception as e:
+            logger.debug(f"Multimodal audio transcription fallback failed: {e}")
+
+        return ""
 
 
 ai_engine = AIEngine()

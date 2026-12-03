@@ -201,13 +201,13 @@
   </div>
 
   <div class="global-ai-toggle" style="margin-top:-8px">
-    <span style="font-size:18px">🎯</span>
+    <span style="font-size:18px">🔁</span>
     <div>
-      <div style="font-size:14px;font-weight:600">Chế độ bám sát khách</div>
-      <div style="font-size:12px;color:var(--text-muted)" id="persistent-follow-status">Đang tải...</div>
+      <div style="font-size:14px;font-weight:600">Follow-up tự động (30p / 2h / 4h)</div>
+      <div style="font-size:12px;color:var(--text-muted)" id="ov-followup-status">Đang tải...</div>
     </div>
     <label class="toggle" style="margin-left:auto">
-      <input type="checkbox" id="persistent-follow-toggle" onchange="togglePersistentFollow()">
+      <input type="checkbox" id="ov-followup-toggle" onchange="toggleOverviewFollowup()">
       <span class="slider"></span>
     </label>
   </div>
@@ -332,29 +332,87 @@
   </div>
   <div class="card" style="margin-bottom:16px">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px">
-      <h3 style="font-size:16px">💬 Tự động chat lại khách cũ trong ngày</h3>
-      <span id="fu-sent-today" class="badge badge-info">Đã nhắc hôm nay: 0 khách</span>
+      <h3 style="font-size:16px">🔁 Follow-up tự động tiếng Lào (30p / 2h / 4h)</h3>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <span id="fu-sent-today" class="badge badge-info">Đã gửi hôm nay: 0</span>
+      </div>
     </div>
-    <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px">
-      Tự động nhắn nhắc lại những khách đã chat trong ngày hôm nay nhưng chưa chốt đơn (mỗi khách chỉ nhắn tối đa 1 lần/ngày).
-    </p>
-    <div class="form-group" style="display:flex;align-items:center;gap:10px">
+    <div class="form-group" style="display:flex;align-items:center;gap:10px;margin-top:8px">
       <input type="checkbox" id="fu-enabled" style="width:18px;height:18px;cursor:pointer">
-      <label for="fu-enabled" style="margin:0;cursor:pointer;font-weight:600">Bật chức năng tự động chat lại khách cũ trong ngày</label>
+      <label for="fu-enabled" style="margin:0;cursor:pointer;font-weight:600">Bật toàn bộ hệ thống Follow-up tự động</label>
     </div>
-    <div class="form-group" style="max-width:260px">
-      <label>Thời gian chờ sau tin nhắn cuối (phút)</label>
-      <input id="fu-delay" type="number" min="1" max="1440" value="60">
+
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:12px 0">
+      <div style="border:1px solid var(--border);border-radius:8px;padding:12px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+          <input type="checkbox" id="fu-30m-enabled" style="width:16px;height:16px">
+          <label for="fu-30m-enabled" style="margin:0;font-weight:600">Mốc 1: Sau 30 phút (Xin thông tin)</label>
+        </div>
+        <textarea id="fu-30m-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 30 phút..."></textarea>
+      </div>
+      <div style="border:1px solid var(--border);border-radius:8px;padding:12px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+          <input type="checkbox" id="fu-2h-enabled" style="width:16px;height:16px">
+          <label for="fu-2h-enabled" style="margin:0;font-weight:600">Mốc 2: Sau 2 tiếng (Tạo niềm tin)</label>
+        </div>
+        <textarea id="fu-2h-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 2 tiếng..."></textarea>
+      </div>
+      <div style="border:1px solid var(--border);border-radius:8px;padding:12px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+          <input type="checkbox" id="fu-4h-enabled" style="width:16px;height:16px">
+          <label for="fu-4h-enabled" style="margin:0;font-weight:600">Mốc 3: Sau 4 tiếng (Ưu đãi giảm giá)</label>
+        </div>
+        <textarea id="fu-4h-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 4 tiếng (dùng {discount})..."></textarea>
+      </div>
     </div>
-    <div class="form-group">
-      <label>Câu chat gửi lại khách cũ (dùng <code>{name}</code> để tự chèn tên khách)</label>
-      <textarea id="fu-message" rows="4" placeholder="Nhập nội dung câu chat gửi lại khách cũ..."></textarea>
+
+    <div class="form-group" style="max-width:240px;margin-bottom:12px">
+      <label>Mức giảm giá (Kip)</label>
+      <input id="fu-discount-kip" type="number" min="0" step="1000" value="15000">
     </div>
-    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-      <button class="btn btn-primary" onclick="saveFollowupSettings()">💾 Lưu cấu hình</button>
+
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+      <button class="btn btn-primary" onclick="saveFollowupSettings()">💾 Lưu cấu hình Follow-up</button>
       <button class="btn btn-secondary" onclick="runFollowupNow()">🚀 Chạy gửi ngay 1 lượt</button>
       <span id="fu-status" style="font-size:13px;color:var(--success)"></span>
     </div>
+
+    <details style="margin-top:8px">
+      <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--text-muted)">📜 Lịch sử Follow-up &amp; Hàng đợi gần đây</summary>
+      <div style="max-height:220px;overflow:auto;margin-top:8px">
+        <table>
+          <thead><tr><th>Khách hàng</th><th>Mốc</th><th>Trạng thái</th><th>Nội dung</th></tr></thead>
+          <tbody id="fu-history-body"></tbody>
+        </table>
+      </div>
+    </details>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <h3 style="margin-bottom:8px;font-size:16px">💬 Tự động trả lời bình luận Facebook (Tiếng Lào)</h3>
+    <div class="form-group" style="display:flex;align-items:center;gap:10px">
+      <input type="checkbox" id="cm-enabled" style="width:18px;height:18px;cursor:pointer">
+      <label for="cm-enabled" style="margin:0;cursor:pointer;font-weight:600">Bật tự động trả lời bình luận &amp; nhắn tin riêng (Private Reply)</label>
+    </div>
+    <div class="form-group">
+      <label>FACEBOOK_PAGE_ACCESS_TOKEN (Tùy chọn - cần để đọc/trả lời trực tiếp qua Graph API)</label>
+      <input id="cm-fb-token" type="password" placeholder="Nhập token mới nếu muốn cập nhật (để trống nếu giữ nguyên)">
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn btn-primary" onclick="saveCommentSettings()">💾 Lưu cấu hình bình luận</button>
+      <button class="btn btn-outline" onclick="checkFbPermissions()">🔍 Kiểm tra quyền API Facebook</button>
+      <span id="cm-status" style="font-size:13px"></span>
+    </div>
+    <div id="cm-perm-result" style="font-size:12px;margin-bottom:10px"></div>
+    <details>
+      <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--text-muted)">📜 Lịch sử bình luận đã xử lý</summary>
+      <div style="max-height:200px;overflow:auto;margin-top:8px">
+        <table>
+          <thead><tr><th>Khách</th><th>Bình luận</th><th>Trả lời</th><th>Trạng thái</th></tr></thead>
+          <tbody id="cm-history-body"></tbody>
+        </table>
+      </div>
+    </details>
   </div>
   <div class="alert alert-warning">
     ⚠️ Thay đổi API Key phải cập nhật trong file <strong>.env</strong> rồi khởi động lại hệ thống. Dashboard chỉ hiển thị trạng thái.
@@ -514,7 +572,7 @@ function loadPage(page) {
   else if (page === 'orders') loadOrders();
   else if (page === 'products') loadProducts();
   else if (page === 'logs') loadLogs();
-  else if (page === 'settings') { loadFollowupSettings(); loadSystemConfigForm(); }
+  else if (page === 'settings') { loadFollowupSettings(); loadCommentSettings(); loadSystemConfigForm(); }
 }
 
 // ── API helpers ─────────────────────────────────────────────────────────────
@@ -548,13 +606,13 @@ async function loadSystemStatus() {
   document.getElementById('ai-global-toggle').checked = data.ai_enabled_global;
   document.getElementById('ai-global-status').textContent = data.ai_enabled_global ? '✅ Đang hoạt động' : '🔴 Đã tắt';
 
-  // Persistent follow-up toggle
-  const pfEl = document.getElementById('persistent-follow-toggle');
-  const pfSt = document.getElementById('persistent-follow-status');
-  if (pfEl && pfSt) {
-    pfEl.checked = !!data.persistent_follow_enabled;
-    pfSt.textContent = data.persistent_follow_enabled
-      ? '✅ Đang bật — Sau 60s chưa phản hồi tự báo giá, thuyết phục & xin địa chỉ'
+  // Follow-up overview card
+  const fuToggle = document.getElementById('ov-followup-toggle');
+  const fuStatus = document.getElementById('ov-followup-status');
+  if (fuToggle && fuStatus) {
+    fuToggle.checked = !!data.followup_enabled;
+    fuStatus.textContent = data.followup_enabled
+      ? `✅ Đang bật — Đã gửi hôm nay: ${data.sent_today_followups || 0}`
       : '🔴 Đã tắt';
   }
 
@@ -586,16 +644,12 @@ async function toggleGlobalAI() {
   await loadSystemStatus();
 }
 
-async function togglePersistentFollow() {
-  const data = await apiFetch('/api/system/toggle-persistent-follow', { method: 'POST' });
-  if (data) {
-    const pfEl = document.getElementById('persistent-follow-toggle');
-    const pfSt = document.getElementById('persistent-follow-status');
-    if (pfEl) pfEl.checked = !!data.persistent_follow_enabled;
-    if (pfSt) pfSt.textContent = data.persistent_follow_enabled
-      ? '✅ Đang bật — Sau 60s chưa phản hồi tự báo giá, thuyết phục & xin địa chỉ'
-      : '🔴 Đã tắt';
-  }
+async function toggleOverviewFollowup() {
+  const cur = await apiFetch('/api/system/followup-settings');
+  if (!cur) return;
+  cur.enabled = document.getElementById('ov-followup-toggle').checked;
+  await apiFetch('/api/system/followup-settings', { method: 'PUT', body: JSON.stringify(cur) });
+  await loadSystemStatus();
 }
 
 // ── Conversations ───────────────────────────────────────────────────────────
@@ -842,9 +896,26 @@ async function loadFollowupSettings() {
   const data = await apiFetch('/api/system/followup-settings');
   if (!data) return;
   document.getElementById('fu-enabled').checked = !!data.enabled;
-  document.getElementById('fu-delay').value = data.delay_minutes || 60;
-  document.getElementById('fu-message').value = data.message || '';
-  document.getElementById('fu-sent-today').textContent = `Đã nhắc hôm nay: ${data.sent_today || 0} khách`;
+  document.getElementById('fu-30m-enabled').checked = !!data.stage_30m_enabled;
+  document.getElementById('fu-2h-enabled').checked = !!data.stage_2h_enabled;
+  document.getElementById('fu-4h-enabled').checked = !!data.stage_4h_enabled;
+  document.getElementById('fu-30m-msg').value = data.message_30m || '';
+  document.getElementById('fu-2h-msg').value = data.message_2h || '';
+  document.getElementById('fu-4h-msg').value = data.message_4h || '';
+  document.getElementById('fu-discount-kip').value = data.discount_kip ?? 15000;
+  document.getElementById('fu-sent-today').textContent = `Đã gửi hôm nay: ${data.sent_today || 0}`;
+
+  const histBody = document.getElementById('fu-history-body');
+  if (histBody) {
+    const stMap = { sent: '✅ Đã gửi', queued: '⏳ Hàng đợi', cancelled: '🚫 Đã hủy', failed: '❌ Lỗi' };
+    histBody.innerHTML = (data.history || []).map(h => `
+      <tr>
+        <td>${escHtml(h.customer_name || '')}</td>
+        <td><span class="badge badge-info">${escHtml(h.stage)}</span></td>
+        <td>${stMap[h.status] || h.status}</td>
+        <td style="font-size:12px;max-width:340px;white-space:normal">${escHtml((h.message_text || '').slice(0, 120))}</td>
+      </tr>`).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--text-muted)">Chưa có lịch sử Follow-up</td></tr>';
+  }
 }
 
 async function saveFollowupSettings() {
@@ -852,16 +923,21 @@ async function saveFollowupSettings() {
   statusEl.textContent = '⏳ Đang lưu...';
   const payload = {
     enabled: document.getElementById('fu-enabled').checked,
-    delay_minutes: parseInt(document.getElementById('fu-delay').value || '60', 10),
-    message: document.getElementById('fu-message').value,
+    stage_30m_enabled: document.getElementById('fu-30m-enabled').checked,
+    stage_2h_enabled: document.getElementById('fu-2h-enabled').checked,
+    stage_4h_enabled: document.getElementById('fu-4h-enabled').checked,
+    message_30m: document.getElementById('fu-30m-msg').value,
+    message_2h: document.getElementById('fu-2h-msg').value,
+    message_4h: document.getElementById('fu-4h-msg').value,
+    discount_kip: parseInt(document.getElementById('fu-discount-kip').value || '15000', 10),
   };
   const data = await apiFetch('/api/system/followup-settings', {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
   if (data) {
-    document.getElementById('fu-sent-today').textContent = `Đã nhắc hôm nay: ${data.sent_today || 0} khách`;
-    statusEl.textContent = `✅ Đã lưu (${data.enabled ? 'Đang BẬT' : 'Đang TẮT'})`;
+    document.getElementById('fu-sent-today').textContent = `Đã gửi hôm nay: ${data.sent_today || 0}`;
+    statusEl.textContent = `✅ Đã lưu (${data.enabled ? 'Follow-up BẬT' : 'Follow-up TẮT'})`;
     setTimeout(() => { statusEl.textContent = ''; }, 4000);
   } else {
     statusEl.textContent = '❌ Lưu thất bại';
@@ -873,12 +949,56 @@ async function runFollowupNow() {
   statusEl.textContent = '⏳ Đang kiểm tra & gửi...';
   const data = await apiFetch('/api/system/followup-run-now', { method: 'POST' });
   if (data) {
-    document.getElementById('fu-sent-today').textContent = `Đã nhắc hôm nay: ${data.sent_today || 0} khách`;
+    document.getElementById('fu-sent-today').textContent = `Đã gửi hôm nay: ${data.sent_today || 0}`;
     statusEl.textContent = `✅ Đã gửi ${data.sent_now || 0} khách`;
+    loadFollowupSettings();
     setTimeout(() => { statusEl.textContent = ''; }, 5000);
   } else {
     statusEl.textContent = '❌ Gửi thất bại';
   }
+}
+
+async function loadCommentSettings() {
+  const data = await apiFetch('/api/system/comment-settings');
+  if (!data) return;
+  document.getElementById('cm-enabled').checked = !!data.enabled;
+  const tbody = document.getElementById('cm-history-body');
+  if (tbody) {
+    tbody.innerHTML = (data.history || []).map(c => `
+      <tr>
+        <td>${escHtml(c.commenter_name || '')}</td>
+        <td style="font-size:12px">${escHtml(c.comment_text || '')}</td>
+        <td style="font-size:12px">${escHtml(c.reply_text || '')}${c.private_reply_sent ? ' <span class="badge badge-green">Inbox</span>' : ''}</td>
+        <td>${escHtml(c.status || '')}</td>
+      </tr>`).join('') || '<tr><td colspan="4" style="text-align:center;color:var(--text-muted)">Chưa có bình luận nào</td></tr>';
+  }
+}
+
+async function saveCommentSettings() {
+  const st = document.getElementById('cm-status');
+  st.textContent = '⏳ Đang lưu...';
+  const tok = document.getElementById('cm-fb-token').value.trim();
+  const body = { enabled: document.getElementById('cm-enabled').checked };
+  if (tok) body.facebook_token = tok;
+  const data = await apiFetch('/api/system/comment-settings', { method: 'PUT', body: JSON.stringify(body) });
+  if (data) {
+    st.textContent = `✅ Đã lưu (${data.enabled ? 'Đang BẬT' : 'Đang TẮT'})`;
+    document.getElementById('cm-fb-token').value = '';
+    setTimeout(() => { st.textContent = ''; }, 4000);
+  } else {
+    st.textContent = '❌ Lưu thất bại';
+  }
+}
+
+async function checkFbPermissions() {
+  const box = document.getElementById('cm-perm-result');
+  box.innerHTML = '<span style="color:var(--text-muted)">⏳ Đang kiểm tra quyền Facebook API...</span>';
+  const data = await apiFetch('/api/system/comment-check-permissions');
+  if (!data) {
+    box.innerHTML = '<div class="alert alert-danger">Không thể kiểm tra quyền Facebook API</div>';
+    return;
+  }
+  box.innerHTML = `<div class="alert ${data.ok ? 'alert-success' : 'alert-warning'}">${escHtml(data.message || '')}</div>`;
 }
 
 async function checkAllConnections() {

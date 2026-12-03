@@ -201,92 +201,6 @@ class ConversationService:
                 attachment_text=att_text,
             )
 
-    async def send_persistent_followup(self, db: AsyncSession, conv: Conversation) -> bool:
-        """
-        Chế độ bám sát khách: khi khách mới đã xem tin nhắn qua 15 giây mà chưa trả lời,
-        tự động báo giá, thuyết phục theo tiêu chí sản phẩm và xin địa chỉ + SĐT.
-        """
-        pancake_conversation_id = conv.pancake_conversation_id
-        lock = get_conversation_lock(pancake_conversation_id)
-        async with lock:
-            from app.models.system_log import AppSetting
-            pf_row = (
-                await db.execute(select(AppSetting).where(AppSetting.key == "persistent_follow_enabled"))
-            ).scalar_one_or_none()
-            if pf_row is not None and (pf_row.value or "").lower() != "true":
-                return False
-
-            can_send, _ = await staff_control.can_ai_send(db, pancake_conversation_id)
-            if not can_send or not conv.ai_enabled or conv.status not in (
-                ConversationStatus.AI_ACTIVE,
-                ConversationStatus.STAFF_ACTIVE,
-            ):
-                return False
-            last_shop_at = max(
-                [dt for dt in (conv.last_ai_message_at, conv.last_staff_message_at) if dt is not None],
-                default=None,
-            )
-            if last_shop_at is None:
-                return False
-            if conv.last_customer_message_at and conv.last_customer_message_at > last_shop_at:
-                return False
-
-            cust_stmt = (
-                select(Message.content)
-                .where(Message.conversation_id == conv.id, Message.sender == MessageSender.CUSTOMER)
-                .order_by(Message.created_at.desc())
-                .limit(10)
-            )
-            cust_msgs = list((await db.execute(cust_stmt)).scalars().all())
-            if ai_engine.has_phone_and_address(cust_msgs):
-                return False
-
-            from app.services.product_service import product_service
-            matched_product = None
-            product_code = None
-            hist_stmt = (
-                select(Message.sender, Message.content, Message.raw_payload)
-                .where(Message.conversation_id == conv.id)
-                .order_by(Message.created_at.asc())
-                .limit(10)
-            )
-            hist_rows = (await db.execute(hist_stmt)).all()
-            for _, h_content, h_raw in hist_rows:
-                att_src = ""
-                if h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"):
-                    att_src = h_content
-                if h_raw:
-                    att_src += "\n" + h_raw
-                if att_src.strip():
-                    product_code = product_service.extract_product_code("", att_src)
-                    if product_code:
-                        break
-            if not product_code:
-                for h_sender, h_content, _ in hist_rows:
-                    if h_sender == MessageSender.CUSTOMER and h_content:
-                        product_code = product_service.extract_product_code(h_content, "")
-                        if product_code:
-                            break
-            if product_code:
-                matched_product = await product_service.get_product_by_code(db, product_code)
-
-            reply_text = await ai_engine.generate_persuasive_followup(
-                db, conv, matched_product=matched_product
-            )
-            if not reply_text:
-                return False
-
-            try:
-                await pancake_inbox.send_message(pancake_conversation_id, reply_text)
-                await staff_control.record_ai_sent(pancake_conversation_id)
-                await self.save_message(db, conv, MessageSender.AI, reply_text)
-                await db.commit()
-                logger.info(f"🎯 Đã gửi tin bám sát khách (>15s đã xem) cho {pancake_conversation_id}")
-                return True
-            except PancakeAPIError as e:
-                await self._log(db, "error", f"Gửi tin bám sát khách thất bại: {e}", pancake_conversation_id)
-                return False
-
     def _is_specific_branch(self, message_text: str) -> bool:
         """Nhận diện khách gửi cụ thể 1 chi nhánh (VD: ສາຂາ ..., ອານຸສິດ ສາຂາ ..., chi nhánh ...)."""
         txt = (message_text or "").strip().lower()
@@ -332,6 +246,50 @@ class ConversationService:
                 pass
         return False
 
+    def _extract_attachment_urls(self, raw_payload: str | dict | None, kind: str) -> list[str]:
+        """Trích xuất URL hình ảnh hoặc audio từ attachments trong raw_payload của khách."""
+        if not raw_payload:
+            return []
+        try:
+            raw = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        except Exception:
+            return []
+        if not isinstance(raw, dict):
+            return []
+
+        msg_obj = raw.get("message") if isinstance(raw.get("message"), dict) else raw
+        attachments = msg_obj.get("attachments") or raw.get("attachments") or []
+        urls: list[str] = []
+        for att in attachments:
+            if not isinstance(att, dict):
+                continue
+            t = str(att.get("type") or "").lower()
+            mt = str(att.get("mime_type") or "").lower()
+            url = (
+                att.get("url")
+                or att.get("file_url")
+                or (att.get("image_data") or {}).get("url")
+                or (att.get("payload") or {}).get("url")
+                or ""
+            )
+            url = str(url).strip()
+            if not url.startswith("http"):
+                continue
+
+            if kind == "image":
+                if t in ("image", "photo") or mt.startswith("image/") or any(
+                    ext in url.lower() for ext in (".jpg", ".jpeg", ".png", ".webp")
+                ):
+                    if url not in urls:
+                        urls.append(url)
+            elif kind == "audio":
+                if "audio" in t or mt.startswith("audio/") or any(
+                    ext in url.lower() for ext in ("audioclip", ".ogg", ".mp3", ".m4a", ".wav", ".aac")
+                ):
+                    if url not in urls:
+                        urls.append(url)
+        return urls
+
     async def _reply_to_customer_message(
         self,
         db: AsyncSession,
@@ -343,6 +301,29 @@ class ConversationService:
         """Xử lý logic khớp mã SP, gọi AI và gửi phản hồi cho khách"""
         pancake_conversation_id = conv.pancake_conversation_id
         if True:
+            # 6a-0. Nếu bot hoặc nhân viên đã gửi SĐT (hoặc hồ sơ đã có SĐT) → không tự động trả lời nữa
+            if (conv.customer_phone or "").strip():
+                logger.info(f"🛑 Hội thoại {pancake_conversation_id} đã có SĐT → AI không tự động trả lời")
+                msg.processed = True
+                await db.commit()
+                return
+
+            shop_msgs_stmt = (
+                select(Message.content)
+                .where(
+                    Message.conversation_id == conv.id,
+                    Message.sender.in_([MessageSender.STAFF, MessageSender.AI]),
+                )
+                .order_by(Message.created_at.desc())
+                .limit(30)
+            )
+            shop_texts = (await db.execute(shop_msgs_stmt)).scalars().all()
+            if any(ai_engine.has_real_phone(t) for t in shop_texts if t):
+                logger.info(f"🛑 Bot/nhân viên đã gửi SĐT trong {pancake_conversation_id} → AI dừng trả lời")
+                msg.processed = True
+                await db.commit()
+                return
+
             # 6a. Kiểm tra NGAY TỪ ĐẦU: nếu khách đã gửi đủ SĐT + địa chỉ (kể cả ngay tin nhắn đầu tiên)
             # thì KHÔNG gửi mẫu tự động hay AI nữa — chốt im lặng để sale tự lên đơn!
             cust_stmt = (
@@ -489,57 +470,66 @@ class ConversationService:
             if matched_product:
                 logger.info(f"🏷️ Khớp mã sản phẩm {product_code} → {matched_product.name}")
 
-            # 6c. Nếu khách gửi tin nhắn thoại (audio) → báo giá sản phẩm + câu cam kết + xin địa chỉ
+            # 6c. Nếu khách gửi tin nhắn thoại (audio) → Speech-to-Text (Lào/Thái/Việt) + AI phân tích & trả lời tiếng Lào
             if self._is_audio_message(message_text, attachment_text, getattr(msg, "raw_payload", None)):
                 lang = Language.LAO if settings.FORCE_LAO_ONLY else ai_engine.detect_language(message_text)
                 conv.detected_language = lang
                 await db.commit()
 
-                if matched_product:
-                    price_line = (
-                        f"💰 ລາຄາ: {matched_product.price:,.0f} ກີບ"
-                        if matched_product.price and matched_product.price > 0
-                        else "💰 ລາຄາໂປຣໂມຊັນພິເສດ (ສົ່ງຟຣີ)"
+                audio_urls = self._extract_attachment_urls(getattr(msg, "raw_payload", None), "audio")
+                transcript = ""
+                if audio_urls:
+                    transcript = await ai_engine.transcribe_audio(audio_urls[0])
+
+                if transcript:
+                    logger.info(f"🎙️ STT ghi âm ({pancake_conversation_id}): {transcript[:120]}")
+                    msg.content = f"[Ghi âm]: {transcript}"
+                    reply_text, is_escalate, is_order_confirmed, order_data = await ai_engine.generate_reply(
+                        db=db,
+                        conversation=conv,
+                        latest_customer_message=transcript,
+                        language=lang,
+                        matched_product=matched_product,
                     )
-                    audio_reply = (
-                        f"ສະບາຍດີ {conv.customer_name or ''} ເຈົ້າ! 🙏\n"
-                        f"🏷️ ສິນຄ້າ: {matched_product.name}\n"
-                        f"{price_line}\n\n"
-                        "✅ ຮັບປະກັນສິນຄ້າແທ້ 100%, ລູກຄ້າສາມາດກວດເບິ່ງສິນຄ້າກ່ອນຊຳລະເງິນໄດ້.\n"
-                        "✅ ຮອງຮັບການປ່ຽນ ຫຼື ຄືນສິນຄ້າພາຍໃນ 7 ມື້ ຖ້າສິນຄ້າມີບັນຫາ ຫຼື ບໍ່ຕົງຕາມທີ່ໂຄສະນາ.\n"
-                        "✅ ມີບໍລິການເກັບເງິນປາຍທາງ ແລະ ສົ່ງຟຣີທົ່ວປະເທດ.\n\n"
-                        "📍 ລູກຄ້າສົນໃຈສັ່ງຊື້ ກະລຸນາສົ່ງ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທລະສັບ ເພື່ອໃຫ້ຮ້ານຈັດສົ່ງສິນຄ້າໃຫ້ເດີ້ເຈົ້າ 🙏"
+                    audio_reply = reply_text or (
+                        "ຂໍໂທດເຈົ້າ ນ້ອງຟັງສຽງບໍ່ຄ່ອຍຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍສົ່ງຂໍ້ຄວາມສຽງໃໝ່ ຫຼື ພິມເປັນຂໍ້ຄວາມໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
                     )
                 else:
                     audio_reply = (
-                        f"ສະບາຍດີ {conv.customer_name or ''} ເຈົ້າ! 🙏\n"
-                        "✅ ຮັບປະກັນສິນຄ້າແທ້ 100%, ລູກຄ້າສາມາດກວດເບິ່ງສິນຄ້າກ່ອນຊຳລະເງິນໄດ້.\n"
-                        "✅ ຮອງຮັບການປ່ຽນ ຫຼື ຄືນສິນຄ້າພາຍໃນ 7 ມື້ ຖ້າສິນຄ້າມີບັນຫາ ຫຼື ບໍ່ຕົງຕາມທີ່ໂຄສະນາ.\n"
-                        "✅ ມີບໍລິການເກັບເງິນປາຍທາງ ແລະ ສົ່ງຟຣີທົ່ວປະເທດ.\n\n"
-                        "📍 ລູກຄ້າສົນໃຈສິນຄ້າໂຕໃດ ກະລຸນາແຈ້ງຊື່/ລະຫັດສິນຄ້າ ພ້ອມສົ່ງ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທລະສັບ ເພື່ອໃຫ້ຮ້ານແຈ້ງລາຄາ ແລະ ຈັດສົ່ງໃຫ້ເດີ້ເຈົ້າ 🙏"
+                        "ຂໍໂທດເຈົ້າ ນ້ອງຟັງສຽງບໍ່ຄ່ອຍຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍສົ່ງຂໍ້ຄວາມສຽງໃໝ່ ຫຼື ພິມເປັນຂໍ້ຄວາມໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
                     )
-
-                audio_photos = None
-                if (
-                    conv.last_ai_message_at is None
-                    and matched_product
-                    and matched_product.image_url
-                ):
-                    urls = [u.strip() for u in matched_product.image_url.split() if u.strip().startswith("http")]
-                    if urls:
-                        audio_photos = urls
 
                 try:
-                    await pancake_inbox.send_message(
-                        pancake_conversation_id, audio_reply, content_urls=audio_photos
-                    )
+                    await pancake_inbox.send_message(pancake_conversation_id, audio_reply)
                     await staff_control.record_ai_sent(pancake_conversation_id)
                     await self.save_message(db, conv, MessageSender.AI, audio_reply)
                     msg.processed = True
                     await db.commit()
-                    logger.info(f"🎙️ Đã trả lời tin nhắn audio (giá + cam kết + xin địa chỉ) cho {pancake_conversation_id}")
+                    logger.info(f"🎙️ Đã phản hồi tin nhắn thoại cho {pancake_conversation_id}")
                 except PancakeAPIError as e:
                     await self._log(db, "error", f"Gửi tin trả lời audio thất bại: {e}", pancake_conversation_id)
+                return
+
+            # 6c-1. Nếu khách gửi hình ảnh → Vision + OCR nhận diện sản phẩm/chữ & trả lời bằng tiếng Lào
+            customer_image_urls = self._extract_attachment_urls(getattr(msg, "raw_payload", None), "image")
+            if customer_image_urls:
+                lang = Language.LAO if settings.FORCE_LAO_ONLY else ai_engine.detect_language(message_text)
+                conv.detected_language = lang
+                vision_reply = await ai_engine.analyze_customer_image(
+                    db=db,
+                    conversation=conv,
+                    image_urls=customer_image_urls,
+                    customer_question=message_text or "",
+                )
+                try:
+                    await pancake_inbox.send_message(pancake_conversation_id, vision_reply)
+                    await staff_control.record_ai_sent(pancake_conversation_id)
+                    await self.save_message(db, conv, MessageSender.AI, vision_reply)
+                    msg.processed = True
+                    await db.commit()
+                    logger.info(f"🖼️ Đã phân tích ảnh & trả lời cho {pancake_conversation_id}")
+                except PancakeAPIError as e:
+                    await self._log(db, "error", f"Gửi tin trả lời ảnh thất bại: {e}", pancake_conversation_id)
                 return
 
             # 6c-bis. Nếu khách hỏi về điểm đến / giao hàng / ship / COD / nhà xe → gửi câu mẫu + ảnh cam kết

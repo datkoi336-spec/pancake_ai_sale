@@ -41,6 +41,25 @@ async def pancake_webhook(
 
     logger.debug(f"Webhook nhận: {payload.get('type', 'unknown')}")
 
+    # Xử lý webhook bình luận Facebook nếu có
+    if str(payload.get("type") or "").lower() == "comment":
+        from app.services.comment_service import comment_service
+        cfg = await comment_service.get_settings(db)
+        if cfg.get("enabled"):
+            cm = payload.get("comment") or payload.get("data") or {}
+            cm_from = cm.get("from") or payload.get("sender") or {}
+            background_tasks.add_task(
+                comment_service.handle_comment,
+                db=db,
+                comment_id=str(cm.get("id") or ""),
+                page_id=str(payload.get("page_id") or settings.PANCAKE_PAGE_ID),
+                post_id=str(cm.get("post_id") or ""),
+                commenter_id=str(cm_from.get("id") or ""),
+                commenter_name=str(cm_from.get("name") or ""),
+                comment_text=str(cm.get("message") or cm.get("content") or ""),
+            )
+        return {"ok": True, "type": "comment"}
+
     # Parse payload
     parsed = pancake_inbox.parse_webhook_payload(payload)
     conv_id = parsed.get("conversation_id")

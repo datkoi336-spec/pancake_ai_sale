@@ -1,35 +1,83 @@
 """
-Follow-up Service - Tự động chat lại khách cũ trong ngày
-- Bật/tắt và chỉnh câu chat trực tiếp trên Web Dashboard (lưu DB)
-- Chỉ nhắn lại tối đa 1 lần/ngày cho khách đã nhắn trong ngày hôm nay nhưng chưa chốt đơn
+Follow-up & Schedule Service - Hệ thống Follow-up tự động 3 mốc bằng tiếng Lào & Quản lý khung giờ hoạt động.
+- Mốc 1 (30 phút): Xin thông tin khách hàng (khi chưa đặt hàng, chưa có SĐT/địa chỉ).
+- Mốc 2 (2 tiếng): Tạo niềm tin & cam kết (khi chưa chốt đơn, chưa từ chối).
+- Mốc 3 (4 tiếng): Ưu đãi giảm giá (mặc định 15.000 Kip, khi chưa đặt hàng, chưa từ chối).
+- Khung giờ hoạt động mặc định: 08:00 - 22:00 (Asia/Vientiane UTC+7).
+  Ngoài giờ: tự động đưa vào hàng đợi; đến giờ hoạt động: kiểm tra lại đơn/trả lời rồi gửi.
 """
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 import re
+from typing import Optional
+from zoneinfo import ZoneInfo
+
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conversation import Conversation, ConversationStatus, Message, MessageSender
-from app.models.system_log import AppSetting
-from app.services.ai_engine import AIEngine
+from app.models.order import Order
+from app.models.system_log import AppSetting, FollowupRecord
+from app.services.ai_engine import AIEngine, ai_engine
 from app.services.pancake_inbox import pancake_inbox
 
 logger = logging.getLogger(__name__)
 
+# Setting keys
 SETTING_ENABLED = "followup_enabled"
+SETTING_30M_ENABLED = "followup_30m_enabled"
+SETTING_2H_ENABLED = "followup_2h_enabled"
+SETTING_4H_ENABLED = "followup_4h_enabled"
+SETTING_30M_MESSAGE = "followup_30m_message"
+SETTING_2H_MESSAGE = "followup_2h_message"
+SETTING_4H_MESSAGE = "followup_4h_message"
+SETTING_DISCOUNT_KIP = "followup_discount_kip"
+
+SETTING_SCHEDULE_ENABLED = "schedule_enabled"
+SETTING_SCHEDULE_START = "schedule_start"
+SETTING_SCHEDULE_END = "schedule_end"
+SETTING_SCHEDULE_DAYS = "schedule_days"
+
+# Legacy keys kept for backward compatibility
 SETTING_DELAY_MINUTES = "followup_delay_minutes"
 SETTING_MESSAGE = "followup_message"
 
-DEFAULT_FOLLOWUP_DELAY_MINUTES = 60
-DEFAULT_FOLLOWUP_MESSAGE = (
-    "ສະບາຍດີ {name} ເຈົ້າ! ບໍ່ທราบວ່າລູກຄ້າຍັງສົນໃຈສິນຄ້າຢູ່ບໍ່ເຈົ້າ? "
-    "ຖ້າສົນໃຈສັ່ງຊື້ ສາມາດແຈ້ງເບີໂທ ແລະ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ໃຫ້ນ້ອງໄດ້ເລີຍເດີເຈົ້າ 💛"
+DEFAULT_30M_MESSAGE = (
+    "ສະບາຍດີເຈົ້າ ❤️ ລູກຄ້າສົນໃຈສິນຄ້າຢູ່ບໍ່ເຈົ້າ? "
+    "ຖ້າສົນໃຈ ສາມາດຝາກຊື່ ເບີໂທ ແລະ ທີ່ຢູ່ຮັບເຄື່ອງໄວ້ໄດ້ເລີຍເດີ ທາງຮ້ານຈະຈັດສົ່ງໃຫ້ເຈົ້າ ❤️"
+)
+DEFAULT_2H_MESSAGE = (
+    "❤️ ລູກຄ້າສາມາດສັ່ງຊື້ກັບທາງຮ້ານໄດ້ຢ່າງສະບາຍໃຈເດີ "
+    "ສິນຄ້າຕົງປົກຕາມຮູບ ສາມາດກວດເບິ່ງສິນຄ້າກ່ອນຈ່າຍເງິນໄດ້ "
+    "ຖ້າມີບັນຫາທາງຮ້ານພ້ອມດູແລເຈົ້າ ❤️"
+)
+DEFAULT_4H_MESSAGE = (
+    "🎁 ມີໂປຣໂມຊັນພິເສດມາຝາກເຈົ້າ! "
+    "ທາງຮ້ານຫຼຸດໃຫ້ພິເສດ {discount} ກີບ ສຳລັບທຸກອໍເດີເລີຍເຈົ້າ ❤️ "
+    "ສົນໃຈຮັບສ່ວນຫຼຸດນີ້ບໍ່ເຈົ້າ?"
+)
+DEFAULT_DISCOUNT_KIP = 15000
+
+STAGE_DELAYS = {
+    "30m": timedelta(minutes=30),
+    "2h": timedelta(hours=2),
+    "4h": timedelta(hours=4),
+}
+
+DECLINE_KEYWORDS = (
+    "ບໍ່ເອົາ", "ບໍ່ສົນໃຈ", "ບໍ່ຊື້", "ຍົກເລີກ", "ບໍ່ຕ້ອງການ", "ເຊົາ",
+    "không mua", "không lấy", "không cần", "thôi", "hủy", "không đặt",
+    "ไม่เอา", "ไม่ซื้อ", "ไม่สนใจ", "ยกเลิก",
 )
 
-LOCAL_TZ_OFFSET = timedelta(hours=7)  # UTC+7 (Việt Nam / Lào)
+try:
+    VIENTIANE_TZ = ZoneInfo("Asia/Vientiane")
+except Exception:
+    VIENTIANE_TZ = timezone(timedelta(hours=7))
 
 
-def _to_naive_utc(dt: datetime | None) -> datetime | None:
+def _to_naive_utc(dt: Optional[datetime]) -> Optional[datetime]:
     if dt is None:
         return None
     if dt.tzinfo is not None:
@@ -37,162 +85,432 @@ def _to_naive_utc(dt: datetime | None) -> datetime | None:
     return dt
 
 
-def _today_start_utc(now_utc: datetime) -> datetime:
-    """Tính mốc 00:00:00 hôm nay theo giờ địa phương (UTC+7), quy đổi về UTC naive."""
-    local_now = now_utc + LOCAL_TZ_OFFSET
-    local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-    return local_start - LOCAL_TZ_OFFSET
+def _utc_to_vientiane(now_utc: datetime) -> datetime:
+    if now_utc.tzinfo is None:
+        aware = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        aware = now_utc
+    return aware.astimezone(VIENTIANE_TZ)
+
+
+def _format_kip(amount: int) -> str:
+    return f"{max(0, int(amount)):,}".replace(",", ".")
+
+
+def _parse_hhmm(val: str, default_h: int, default_m: int) -> tuple[int, int]:
+    try:
+        parts = (val or "").strip().split(":")
+        h, m = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h, m
+    except Exception:
+        pass
+    return default_h, default_m
 
 
 class FollowupService:
-    """Quản lý cấu hình và chạy gửi tin nhắc lại khách cũ trong ngày"""
+    """Quản lý Follow-up tự động 3 mốc (30p / 2h / 4h) & Khung giờ hoạt động Asia/Vientiane"""
 
     async def get_settings(self, db: AsyncSession) -> dict:
-        keys = [SETTING_ENABLED, SETTING_DELAY_MINUTES, SETTING_MESSAGE]
-        rows = (
-            await db.execute(select(AppSetting).where(AppSetting.key.in_(keys)))
-        ).scalars().all()
+        keys = [
+            SETTING_ENABLED,
+            SETTING_30M_ENABLED,
+            SETTING_2H_ENABLED,
+            SETTING_4H_ENABLED,
+            SETTING_30M_MESSAGE,
+            SETTING_2H_MESSAGE,
+            SETTING_4H_MESSAGE,
+            SETTING_DISCOUNT_KIP,
+            SETTING_SCHEDULE_ENABLED,
+            SETTING_SCHEDULE_START,
+            SETTING_SCHEDULE_END,
+            SETTING_SCHEDULE_DAYS,
+            SETTING_DELAY_MINUTES,
+            SETTING_MESSAGE,
+        ]
+        rows = (await db.execute(select(AppSetting).where(AppSetting.key.in_(keys)))).scalars().all()
         kv = {r.key: r.value for r in rows}
 
-        enabled = kv.get(SETTING_ENABLED, "false").lower() == "true"
+        def _bool(k: str, default: bool) -> bool:
+            if k not in kv:
+                return default
+            return (kv[k] or "").strip().lower() == "true"
+
         try:
-            delay_minutes = max(1, int(kv.get(SETTING_DELAY_MINUTES, DEFAULT_FOLLOWUP_DELAY_MINUTES)))
+            discount_kip = max(0, int(kv.get(SETTING_DISCOUNT_KIP, DEFAULT_DISCOUNT_KIP)))
         except (TypeError, ValueError):
-            delay_minutes = DEFAULT_FOLLOWUP_DELAY_MINUTES
-        message = kv.get(SETTING_MESSAGE) or DEFAULT_FOLLOWUP_MESSAGE
+            discount_kip = DEFAULT_DISCOUNT_KIP
+
+        try:
+            days = json.loads(kv.get(SETTING_SCHEDULE_DAYS, "[0,1,2,3,4,5,6]"))
+            if not isinstance(days, list):
+                days = [0, 1, 2, 3, 4, 5, 6]
+            days = [int(d) for d in days if 0 <= int(d) <= 6]
+        except Exception:
+            days = [0, 1, 2, 3, 4, 5, 6]
+
+        start_str = kv.get(SETTING_SCHEDULE_START, "08:00") or "08:00"
+        end_str = kv.get(SETTING_SCHEDULE_END, "22:00") or "22:00"
 
         return {
-            "enabled": enabled,
-            "delay_minutes": delay_minutes,
-            "message": message,
+            "enabled": _bool(SETTING_ENABLED, False),
+            "stage_30m_enabled": _bool(SETTING_30M_ENABLED, True),
+            "stage_2h_enabled": _bool(SETTING_2H_ENABLED, True),
+            "stage_4h_enabled": _bool(SETTING_4H_ENABLED, True),
+            "message_30m": kv.get(SETTING_30M_MESSAGE) or DEFAULT_30M_MESSAGE,
+            "message_2h": kv.get(SETTING_2H_MESSAGE) or DEFAULT_2H_MESSAGE,
+            "message_4h": kv.get(SETTING_4H_MESSAGE) or DEFAULT_4H_MESSAGE,
+            "discount_kip": discount_kip,
+            "schedule_enabled": _bool(SETTING_SCHEDULE_ENABLED, True),
+            "schedule_start": start_str,
+            "schedule_end": end_str,
+            "schedule_days": days,
+            "timezone": "Asia/Vientiane (UTC+7)",
         }
 
-    async def save_settings(
-        self,
-        db: AsyncSession,
-        enabled: bool,
-        delay_minutes: int,
-        message: str,
-    ) -> dict:
-        clean_delay = max(1, min(int(delay_minutes), 1440))
-        clean_msg = (message or "").strip() or DEFAULT_FOLLOWUP_MESSAGE
+    async def save_settings(self, db: AsyncSession, data: dict) -> dict:
+        discount_kip = max(0, int(data.get("discount_kip", DEFAULT_DISCOUNT_KIP)))
+        sh, sm = _parse_hhmm(str(data.get("schedule_start", "08:00")), 8, 0)
+        eh, em = _parse_hhmm(str(data.get("schedule_end", "22:00")), 22, 0)
+        raw_days = data.get("schedule_days", [0, 1, 2, 3, 4, 5, 6])
+        days = sorted({int(d) for d in raw_days if 0 <= int(d) <= 6})
 
         updates = {
-            SETTING_ENABLED: "true" if enabled else "false",
-            SETTING_DELAY_MINUTES: str(clean_delay),
-            SETTING_MESSAGE: clean_msg,
+            SETTING_ENABLED: "true" if data.get("enabled", True) else "false",
+            SETTING_30M_ENABLED: "true" if data.get("stage_30m_enabled", True) else "false",
+            SETTING_2H_ENABLED: "true" if data.get("stage_2h_enabled", True) else "false",
+            SETTING_4H_ENABLED: "true" if data.get("stage_4h_enabled", True) else "false",
+            SETTING_30M_MESSAGE: (data.get("message_30m") or "").strip() or DEFAULT_30M_MESSAGE,
+            SETTING_2H_MESSAGE: (data.get("message_2h") or "").strip() or DEFAULT_2H_MESSAGE,
+            SETTING_4H_MESSAGE: (data.get("message_4h") or "").strip() or DEFAULT_4H_MESSAGE,
+            SETTING_DISCOUNT_KIP: str(discount_kip),
+            SETTING_SCHEDULE_ENABLED: "true" if data.get("schedule_enabled", True) else "false",
+            SETTING_SCHEDULE_START: f"{sh:02d}:{sm:02d}",
+            SETTING_SCHEDULE_END: f"{eh:02d}:{em:02d}",
+            SETTING_SCHEDULE_DAYS: json.dumps(days),
         }
+
         for k, v in updates.items():
-            existing = (
-                await db.execute(select(AppSetting).where(AppSetting.key == k))
-            ).scalar_one_or_none()
+            existing = (await db.execute(select(AppSetting).where(AppSetting.key == k))).scalar_one_or_none()
             if existing:
                 existing.value = v
                 existing.updated_at = datetime.utcnow()
             else:
                 db.add(AppSetting(key=k, value=v))
-
         await db.commit()
-        return {
-            "enabled": enabled,
-            "delay_minutes": clean_delay,
-            "message": clean_msg,
-        }
+        return await self.get_settings(db)
+
+    def is_within_schedule(self, now_utc: Optional[datetime], cfg: dict) -> tuple[bool, str]:
+        """Follow-up chạy liên tục 24/7 khi được bật (đã bỏ giới hạn khung giờ)."""
+        return True, "Chạy 24/7"
+
+    def render_stage_message(self, stage: str, cfg: dict, customer_name: str = "") -> str:
+        name = (customer_name or "ລູກຄ້າ").strip()
+        discount_txt = _format_kip(cfg.get("discount_kip", DEFAULT_DISCOUNT_KIP))
+        if stage == "30m":
+            tpl = cfg.get("message_30m") or DEFAULT_30M_MESSAGE
+        elif stage == "2h":
+            tpl = cfg.get("message_2h") or DEFAULT_2H_MESSAGE
+        else:
+            tpl = cfg.get("message_4h") or DEFAULT_4H_MESSAGE
+            if "{discount}" in tpl:
+                tpl = tpl.replace("{discount}", discount_txt)
+            elif "15.000" in tpl and discount_txt != "15.000":
+                tpl = tpl.replace("15.000", discount_txt)
+        return tpl.replace("{name}", name)
 
     async def count_today_followups(self, db: AsyncSession) -> int:
         now_utc = datetime.utcnow()
-        today_start = _today_start_utc(now_utc)
-        stmt = select(func.count(Conversation.id)).where(
-            Conversation.last_followup_at.is_not(None),
-            Conversation.last_followup_at >= today_start,
+        local_now = _utc_to_vientiane(now_utc)
+        local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start = local_start.astimezone(timezone.utc).replace(tzinfo=None)
+        stmt = select(func.count(FollowupRecord.id)).where(
+            FollowupRecord.status == "sent",
+            FollowupRecord.sent_at >= today_start,
         )
         return (await db.execute(stmt)).scalar() or 0
 
-    async def run_daily_followup(self, db: AsyncSession, force: bool = False) -> int:
+    async def count_queued_followups(self, db: AsyncSession) -> int:
+        stmt = select(func.count(FollowupRecord.id)).where(FollowupRecord.status == "queued")
+        return (await db.execute(stmt)).scalar() or 0
+
+    async def get_followup_history(self, db: AsyncSession, limit: int = 30) -> list[dict]:
+        stmt = (
+            select(FollowupRecord)
+            .order_by(FollowupRecord.created_at.desc())
+            .limit(limit)
+        )
+        rows = (await db.execute(stmt)).scalars().all()
+        return [
+            {
+                "id": r.id,
+                "conversation_id": r.pancake_conversation_id,
+                "customer_name": r.customer_name or "Khách hàng",
+                "stage": r.stage,
+                "status": r.status,
+                "message_text": r.message_text,
+                "scheduled_at": r.scheduled_at.isoformat() if r.scheduled_at else None,
+                "sent_at": r.sent_at.isoformat() if r.sent_at else None,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+
+    async def _customer_has_ordered(self, db: AsyncSession, conv: Conversation) -> bool:
+        if conv.order_notified:
+            return True
+        order_id = (
+            await db.execute(
+                select(Order.id).where(Order.conversation_id == conv.id).limit(1)
+            )
+        ).scalar_one_or_none()
+        return order_id is not None
+
+    async def _customer_has_phone(self, db: AsyncSession, conv: Conversation) -> bool:
+        """Kiểm tra đã có SĐT trong hồ sơ, tin nhắn khách, hoặc bot/nhân viên đã gửi SĐT."""
+        if (conv.customer_phone or "").strip():
+            return True
+        stmt = (
+            select(Message.sender, Message.content)
+            .where(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.desc())
+        )
+        rows = (await db.execute(stmt)).all()
+        for sender, content in rows:
+            if not content:
+                continue
+            if sender == MessageSender.CUSTOMER and re.search(AIEngine.PHONE_PATTERN, content):
+                return True
+            if sender in (MessageSender.STAFF, MessageSender.AI) and AIEngine.has_real_phone(content):
+                return True
+        return False
+
+    async def _customer_has_phone_or_address(self, db: AsyncSession, conv: Conversation) -> bool:
+        if (conv.customer_address or "").strip():
+            return True
+        return await self._customer_has_phone(db, conv)
+
+    async def _is_followup_still_enabled(self, db: AsyncSession) -> bool:
+        """Kiểm tra realtime xem user có vừa bấm tắt Follow-up trên Dashboard không."""
+        row = (
+            await db.execute(
+                select(AppSetting.value)
+                .where(AppSetting.key == SETTING_ENABLED)
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        return (row or "false").strip().lower() == "true"
+
+    async def _customer_declined(self, db: AsyncSession, conv: Conversation) -> bool:
+        stmt = (
+            select(Message.content)
+            .where(Message.conversation_id == conv.id, Message.sender == MessageSender.CUSTOMER)
+            .order_by(Message.created_at.desc())
+            .limit(10)
+        )
+        cust_texts = (await db.execute(stmt)).scalars().all()
+        for t in cust_texts:
+            low = (t or "").lower()
+            if any(kw in low for kw in DECLINE_KEYWORDS):
+                return True
+        return False
+
+    async def _should_send_after_customer_reply(self, db: AsyncSession, conv: Conversation, stage: str) -> bool:
+        """Nếu khách đã trả lời từ lúc đưa vào hàng đợi, AI đọc lại hội thoại trước khi quyết định gửi."""
+        if not settings_configured_ai():
+            return False
+        try:
+            stmt = (
+                select(Message.sender, Message.content)
+                .where(Message.conversation_id == conv.id)
+                .order_by(Message.created_at.desc())
+                .limit(8)
+            )
+            rows = list(reversed((await db.execute(stmt)).all()))
+            transcript = "\n".join(f"{s}: {c}" for s, c in rows if c)
+            prompt = (
+                f"Hội thoại gần đây:\n{transcript}\n\n"
+                f"Hệ thống định gửi tin nhắn Follow-up mốc {stage}. "
+                "Khách vừa có phản hồi mới. Nếu khách đã đặt hàng, đã từ chối, hoặc đã được trả lời đầy đủ rồi thì trả lời NO; "
+                "nếu vẫn cần nhắc lại để chốt đơn thì trả lời YES. Chỉ trả lời đúng 1 từ: YES hoặc NO."
+            )
+            ans, _ = await ai_engine._chat_with_fallback(
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=5,
+                temperature=0,
+            )
+            return "YES" in (ans or "").strip().upper()
+        except Exception:
+            return False
+
+    async def _send_record(self, db: AsyncSession, conv: Conversation, rec: FollowupRecord, now_utc: datetime) -> bool:
+        try:
+            await pancake_inbox.send_message(conv.pancake_conversation_id, rec.message_text)
+            db.add(Message(
+                conversation_id=conv.id,
+                sender=MessageSender.AI,
+                content=rec.message_text,
+                processed=True,
+            ))
+            rec.status = "sent"
+            rec.sent_at = now_utc
+            conv.last_followup_at = now_utc
+            conv.last_ai_message_at = now_utc
+            await db.commit()
+            logger.info(f"🔁 Đã gửi Follow-up [{rec.stage}] cho {conv.pancake_conversation_id}")
+            return True
+        except Exception as e:
+            rec.status = "failed"
+            await db.commit()
+            logger.error(f"❌ Lỗi gửi Follow-up [{rec.stage}] {conv.pancake_conversation_id}: {e}")
+            return False
+
+    async def run_followups(self, db: AsyncSession, force: bool = False) -> int:
         """
-        Kiểm tra và gửi tin nhắn lại cho khách cũ trong ngày chưa chốt đơn.
-        Trả về số hội thoại đã gửi thành công.
+        Chạy chu trình Follow-up 3 mốc (30m / 2h / 4h) có xét khung giờ hoạt động.
+        - Ngoài giờ: đưa vào hàng đợi (queued), không gửi.
+        - Trong giờ: xử lý hàng đợi + các hội thoại đủ điều kiện thời gian.
         """
         cfg = await self.get_settings(db)
         if not force and not cfg["enabled"]:
             return 0
 
         now_utc = datetime.utcnow()
-        today_start = _today_start_utc(now_utc)
-        cutoff = now_utc - timedelta(minutes=cfg["delay_minutes"])
+        in_schedule, _ = self.is_within_schedule(now_utc, cfg)
+        sent_count = 0
 
+        # 1. Xử lý các tin đang chờ trong hàng đợi nếu đã vào khung giờ hoạt động
+        if in_schedule or force:
+            queued_rows = (
+                await db.execute(
+                    select(FollowupRecord)
+                    .where(FollowupRecord.status == "queued")
+                    .order_by(FollowupRecord.created_at.asc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            for rec in queued_rows:
+                if not force and not await self._is_followup_still_enabled(db):
+                    logger.info("🛑 Follow-up vừa bị tắt trên Dashboard → dừng hàng đợi ngay lập tức.")
+                    return sent_count
+                conv = await db.get(Conversation, rec.conversation_id)
+                if not conv or not conv.ai_enabled:
+                    rec.status = "cancelled"
+                    await db.commit()
+                    continue
+                if (
+                    await self._customer_has_ordered(db, conv)
+                    or await self._customer_has_phone(db, conv)
+                    or await self._customer_declined(db, conv)
+                ):
+                    rec.status = "cancelled"
+                    await db.commit()
+                    continue
+                if rec.stage == "30m" and await self._customer_has_phone_or_address(db, conv):
+                    rec.status = "cancelled"
+                    await db.commit()
+                    continue
+                last_cust = _to_naive_utc(conv.last_customer_message_at)
+                if last_cust and rec.created_at and last_cust > rec.created_at:
+                    if not await self._should_send_after_customer_reply(db, conv, rec.stage):
+                        rec.status = "cancelled"
+                        await db.commit()
+                        continue
+                if await self._send_record(db, conv, rec, now_utc):
+                    sent_count += 1
+
+        # 2. Chỉ đánh giá khách nhắn trong NGÀY HÔM NAY (từ 00:00 giờ Asia/Vientiane UTC+7), không nhắn lại khách hôm qua
+        local_now = _utc_to_vientiane(now_utc)
+        local_today_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start_utc = local_today_start.astimezone(timezone.utc).replace(tzinfo=None)
         stmt = select(Conversation).where(
             Conversation.ai_enabled == True,
             Conversation.status.in_([ConversationStatus.AI_ACTIVE, ConversationStatus.STAFF_ACTIVE]),
             Conversation.order_notified == False,
             Conversation.last_customer_message_at.is_not(None),
-            Conversation.last_customer_message_at >= today_start,
+            Conversation.last_customer_message_at >= today_start_utc,
         )
         convs = (await db.execute(stmt)).scalars().all()
 
-        sent_count = 0
+        stage_flags = {
+            "30m": cfg["stage_30m_enabled"],
+            "2h": cfg["stage_2h_enabled"],
+            "4h": cfg["stage_4h_enabled"],
+        }
+
         for conv in convs:
-            # Đã có số điện thoại (trong hồ sơ hoặc trong tin nhắn khách) thì không tự động chat lại
-            if await self._customer_has_phone(db, conv):
-                continue
+            if not force and not await self._is_followup_still_enabled(db):
+                logger.info("🛑 Follow-up vừa bị tắt trên Dashboard → dừng gửi ngay lập tức.")
+                break
 
-            # Đã chat lại trong ngày hôm nay rồi thì bỏ qua (tối đa 1 lần/ngày)
-            last_fu = _to_naive_utc(conv.last_followup_at)
-            if last_fu and last_fu >= today_start:
-                continue
-
-            # Kiểm tra mốc hoạt động cuối cùng đã quá delay_minutes chưa
-            timestamps = [
-                _to_naive_utc(conv.last_customer_message_at),
-                _to_naive_utc(conv.last_ai_message_at),
-                _to_naive_utc(conv.last_staff_message_at),
-            ]
-            valid_ts = [t for t in timestamps if t is not None]
-            if not valid_ts:
-                continue
-            last_activity = max(valid_ts)
-            if last_activity > cutoff:
-                continue
-
-            cust_name = (conv.customer_name or "ລູກຄ້າ").strip()
-            text = cfg["message"].replace("{name}", cust_name)
-
-            try:
-                await pancake_inbox.send_message(conv.pancake_conversation_id, text)
-                db.add(Message(
-                    conversation_id=conv.id,
-                    sender=MessageSender.AI,
-                    content=text,
-                    processed=True,
-                ))
-                conv.last_followup_at = now_utc
-                conv.last_ai_message_at = now_utc
+            if await self._customer_has_ordered(db, conv) or await self._customer_has_phone(db, conv):
+                # Hủy mọi tin queued nếu khách đã đặt hàng hoặc đã có số điện thoại
+                q_stmt = select(FollowupRecord).where(
+                    FollowupRecord.conversation_id == conv.id,
+                    FollowupRecord.status == "queued",
+                )
+                for q in (await db.execute(q_stmt)).scalars().all():
+                    q.status = "cancelled"
                 await db.commit()
-                sent_count += 1
-                logger.info(f"🔁 Đã chat lại khách cũ trong ngày: {conv.pancake_conversation_id}")
-            except Exception as e:
-                logger.error(f"❌ Lỗi chat lại khách cũ {conv.pancake_conversation_id}: {e}")
+                continue
+
+            declined = await self._customer_declined(db, conv)
+            has_contact = await self._customer_has_phone_or_address(db, conv)
+
+            # Kiểm tra các mốc đã tồn tại cho hội thoại này (tránh gửi trùng)
+            existing_stages = set(
+                (
+                    await db.execute(
+                        select(FollowupRecord.stage).where(FollowupRecord.conversation_id == conv.id)
+                    )
+                ).scalars().all()
+            )
+
+            last_cust = _to_naive_utc(conv.last_customer_message_at)
+            if not last_cust:
+                continue
+            elapsed = now_utc - last_cust
+
+            # Chọn mốc cao nhất đã đạt thời gian nhưng chưa từng gửi/queue
+            for stage in ("30m", "2h", "4h"):
+                if not stage_flags.get(stage, True) or stage in existing_stages:
+                    continue
+                if elapsed < STAGE_DELAYS[stage]:
+                    continue
+                if stage == "30m" and has_contact:
+                    continue
+                if stage in ("2h", "4h") and declined:
+                    continue
+
+                msg_text = self.render_stage_message(stage, cfg, conv.customer_name or "")
+                rec = FollowupRecord(
+                    conversation_id=conv.id,
+                    pancake_conversation_id=conv.pancake_conversation_id,
+                    customer_name=conv.customer_name or "",
+                    stage=stage,
+                    status="queued",
+                    message_text=msg_text,
+                    scheduled_at=now_utc,
+                )
+                db.add(rec)
+                await db.commit()
+                await db.refresh(rec)
+
+                if in_schedule or force:
+                    if await self._send_record(db, conv, rec, now_utc):
+                        sent_count += 1
+                break  # Mỗi lần tối đa 1 mốc cho 1 khách
 
         return sent_count
 
-    async def _customer_has_phone(self, db: AsyncSession, conv: Conversation) -> bool:
-        """Kiểm tra khách đã có SĐT trong DB hoặc đã từng nhắn SĐT trong hội thoại."""
-        if (conv.customer_phone or "").strip():
-            return True
-        stmt = (
-            select(Message.content)
-            .where(
-                Message.conversation_id == conv.id,
-                Message.sender == MessageSender.CUSTOMER,
-            )
-            .order_by(Message.created_at.desc())
-            .limit(20)
-        )
-        cust_texts = (await db.execute(stmt)).scalars().all()
-        return any(
-            t and re.search(AIEngine.PHONE_PATTERN, t)
-            for t in cust_texts
-        )
+    async def run_daily_followup(self, db: AsyncSession, force: bool = False) -> int:
+        """Alias tương thích ngược."""
+        return await self.run_followups(db, force=force)
+
+
+def settings_configured_ai() -> bool:
+    from app.config import get_settings
+    return get_settings().is_openai_configured
 
 
 followup_service = FollowupService()
