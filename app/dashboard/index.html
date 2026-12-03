@@ -407,19 +407,6 @@
 
 </main>
 
-<!-- Modal: Login -->
-<div class="modal-overlay" id="modal-login">
-  <div class="modal" style="width:380px">
-    <h3>🔐 Đăng nhập Dashboard</h3>
-    <div id="login-error" class="alert alert-danger" style="display:none">Sai tài khoản hoặc mật khẩu!</div>
-    <div class="form-group"><label>Tên đăng nhập</label><input id="login-user" value="admin" autocomplete="username"></div>
-    <div class="form-group"><label>Mật khẩu</label><input id="login-pass" type="password" placeholder="Nhập mật khẩu" autocomplete="current-password" onkeydown="if(event.key==='Enter')submitLogin()"></div>
-    <div class="modal-footer">
-      <button class="btn btn-primary" style="width:100%" onclick="submitLogin()">Đăng nhập</button>
-    </div>
-  </div>
-</div>
-
 <!-- Modal: Add Product -->
 <div class="modal-overlay" id="modal-product">
   <div class="modal">
@@ -531,49 +518,14 @@ function loadPage(page) {
 }
 
 // ── API helpers ─────────────────────────────────────────────────────────────
-let isLoginOpen = false;
-
 async function apiFetch(path, opts = {}) {
-  const u = localStorage.getItem('du');
-  const p = localStorage.getItem('dp');
-  if (!u || !p) {
-    openLoginModal(false);
-    return null;
-  }
-  const creds = btoa(`${u}:${p}`);
   const isFormData = opts.body instanceof FormData;
-  const baseHeaders = isFormData
-    ? { 'Authorization': 'Basic ' + creds }
-    : { 'Content-Type': 'application/json', 'Authorization': 'Basic ' + creds };
+  const baseHeaders = isFormData ? {} : { 'Content-Type': 'application/json' };
   const resp = await fetch(API + path, {
     ...opts,
     headers: { ...baseHeaders, ...(opts.headers || {}) }
   });
-  if (resp.status === 401) {
-    localStorage.removeItem('dp');
-    openLoginModal(true);
-    return null;
-  }
   return resp.ok ? resp.json() : null;
-}
-
-function openLoginModal(showError = false) {
-  if (isLoginOpen) return;
-  isLoginOpen = true;
-  document.getElementById('login-error').style.display = showError ? 'block' : 'none';
-  document.getElementById('modal-login').classList.add('open');
-  setTimeout(() => document.getElementById('login-pass').focus(), 50);
-}
-
-function submitLogin() {
-  const u = document.getElementById('login-user').value.trim();
-  const p = document.getElementById('login-pass').value;
-  if (!u || !p) return;
-  localStorage.setItem('du', u);
-  localStorage.setItem('dp', p);
-  isLoginOpen = false;
-  document.getElementById('modal-login').classList.remove('open');
-  checkMachineSetup().then(ok => { if (ok) loadPage(currentPage); });
 }
 
 // ── Stats ───────────────────────────────────────────────────────────────────

@@ -13,7 +13,17 @@ from integrity import compile_and_sign_dir
 from updater_core import BASE_DIR, get_local_version, is_protected_relpath, load_json
 
 DEFAULT_PRIV_KEY = BASE_DIR.parent / "license_keygen" / "private_key.pem"
-MASTER_ONLY_FILES = {"release.py", "build_client_package.py"}
+CLIENT_EXCLUDED_FILES = {
+    "release.py",
+    "build_client_package.py",
+    ".gitignore",
+    "pyproject.toml",
+    "run_tests.bat",
+    "update_config.example.json",
+    "UPDATE_GUIDE.md",
+    "README.md",
+}
+CLIENT_EXCLUDED_PREFIXES = (".github/", "tests/")
 
 
 def build_client_zip(
@@ -57,7 +67,11 @@ def build_client_zip(
             if not item.is_file():
                 continue
             rel = item.relative_to(base_dir).as_posix()
-            if is_protected_relpath(rel) or rel.startswith("tests/") or rel in MASTER_ONLY_FILES:
+            if rel != ".env.example" and (
+                is_protected_relpath(rel)
+                or rel in CLIENT_EXCLUDED_FILES
+                or any(rel.startswith(p) for p in CLIENT_EXCLUDED_PREFIXES)
+            ):
                 continue
             dst = staging / rel
             dst.parent.mkdir(parents=True, exist_ok=True)

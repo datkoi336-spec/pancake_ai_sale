@@ -68,13 +68,9 @@ async def activate_license(data: dict, request: Request):
     }
 
 
-def verify_auth(credentials: HTTPBasicCredentials = Depends(security)):
-    """Basic auth cho dashboard"""
-    ok_user = secrets.compare_digest(credentials.username, settings.DASHBOARD_USERNAME)
-    ok_pass = secrets.compare_digest(credentials.password, settings.DASHBOARD_PASSWORD)
-    if not (ok_user and ok_pass):
-        raise HTTPException(status_code=401, detail="Sai tài khoản hoặc mật khẩu")
-    return credentials.username
+def verify_auth():
+    """Đã tắt yêu cầu đăng nhập Dashboard theo yêu cầu"""
+    return settings.DASHBOARD_USERNAME
 
 
 # ── Stats ────────────────────────────────────────────────────────────────────
