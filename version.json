@@ -1,9 +1,9 @@
 {
-  "version": "1.0.3",
-  "released_at": "2026-12-03T08:24:57.442040+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.3/pancake_ai_sale-v1.0.3.zip",
-  "sha256": "b61d66f6662233947ab81c465a334407f5375d8c8cd87970d497f878b8ad277a",
-  "signature": "zMn9lANaGCiPNEEN4LbZDbIIH83xSPffPetKZnFjY23g63LkMkYH1kTPErR4X-HmRhgJGkwMG2wDOhZB8_BYCw",
-  "changelog": "Rep song song 5 khach, cho 30s va tat/bat bam sat khach",
+  "version": "1.0.4",
+  "released_at": "2026-12-03T14:51:54.006363+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.4/pancake_ai_sale-v1.0.4.zip",
+  "sha256": "2842cf8d95d453d73beae5813c67b46e06fe4dca17ca888d2de5e05615bf2d03",
+  "signature": "98HzuooGrdpypTSp-rwjKFDe9HXz2eynY8UeaucFj9aBFHYSwxMAH8jyVeoV5cvlMxlJ1sW9k2CNZPRepdyTCw",
+  "changelog": "Nang cap Follow-up 3 moc, doc anh/ghi am, tra loi binh luan FB, chan SDT",
   "min_updater_version": "1.0.0"
 }
