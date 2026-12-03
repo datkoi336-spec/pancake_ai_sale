@@ -4,7 +4,7 @@ Dùng SQLAlchemy async
 """
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool, StaticPool
 from app.config import get_settings
 import logging
 
@@ -28,10 +28,16 @@ ASYNC_DATABASE_URL = _make_async_url(settings.DATABASE_URL)
 # Cấu hình engine
 engine_kwargs = {}
 if "sqlite" in ASYNC_DATABASE_URL:
-    engine_kwargs = {
-        "connect_args": {"check_same_thread": False},
-        "poolclass": StaticPool,
-    }
+    if ":memory:" in ASYNC_DATABASE_URL:
+        engine_kwargs = {
+            "connect_args": {"check_same_thread": False},
+            "poolclass": StaticPool,
+        }
+    else:
+        engine_kwargs = {
+            "connect_args": {"check_same_thread": False, "timeout": 30},
+            "poolclass": NullPool,
+        }
 
 engine = create_async_engine(
     ASYNC_DATABASE_URL,

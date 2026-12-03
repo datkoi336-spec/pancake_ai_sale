@@ -72,8 +72,8 @@ class Settings(BaseSettings):
     TELEGRAM_STAFF_CHAT_ID: str = ""
 
     # ── Logic nhân viên ──────────────────────────────────────────────────
-    # Thời gian chờ trước khi AI tiếp quản (giây) - mặc định 45s
-    STAFF_TAKEOVER_TIMEOUT: int = 45
+    # Thời gian chờ trước khi AI tiếp quản (giây) - mặc định 30s
+    STAFF_TAKEOVER_TIMEOUT: int = 30
     # Polling interval khi không dùng webhook (giây)
     POLLING_INTERVAL: int = 10
     # Số tin nhắn lịch sử tối đa đưa vào context AI

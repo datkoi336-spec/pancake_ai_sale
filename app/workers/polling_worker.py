@@ -105,23 +105,64 @@ class PollingWorker:
                         break
                     await asyncio.sleep(0.2)
 
-                page_convs.sort(key=lambda c: str(c.get("updated_at") or ""), reverse=True)
-                conversations.extend(page_convs[:30])
+                # Loại bỏ trùng conv_id trước khi sort và cắt top 30
+                deduped = []
+                seen_page_cids = set()
+                for c in page_convs:
+                    cid = str(c.get("id") or "")
+                    if cid and cid not in seen_page_cids:
+                        seen_page_cids.add(cid)
+                        deduped.append(c)
+                deduped.sort(key=lambda c: str(c.get("updated_at") or ""), reverse=True)
+                conversations.extend(deduped[:30])
             except PancakeAPIError as e:
                 logger.error(f"Pancake API error (Page {pid}): {e}")
 
-        async with AsyncSessionLocal() as db:
-            for conv_data in conversations:
-                await self._process_conversation(db, conv_data, sync_only=not self._initial_sync_done)
-            if self._initial_sync_done:
-                await self._check_unreplied_conversations(db)
-                await self._check_persistent_followup(db)
-                from app.services.followup_service import followup_service
-                await followup_service.run_daily_followup(db)
+        # Loại bỏ trùng conv_id nếu có
+        unique_convs = []
+        seen_cids = set()
+        for conv_data in conversations:
+            cid = str(conv_data.get("id", ""))
+            if cid and cid not in seen_cids:
+                seen_cids.add(cid)
+                unique_convs.append(conv_data)
 
-        if not self._initial_sync_done:
-            self._initial_sync_done = True
-            logger.info(f"✅ Đã đồng bộ {len(conversations)} hội thoại gần đây vào Dashboard")
+        from app.database import engine
+        if not self._initial_sync_done or ":memory:" in str(engine.url):
+            async with AsyncSessionLocal() as db:
+                for conv_data in unique_convs:
+                    await self._process_conversation(
+                        db, conv_data, sync_only=not self._initial_sync_done
+                    )
+                if self._initial_sync_done:
+                    await self._check_unreplied_conversations(db)
+                    await self._check_persistent_followup(db)
+                    from app.services.followup_service import followup_service
+                    await followup_service.run_daily_followup(db)
+            if not self._initial_sync_done:
+                self._initial_sync_done = True
+                logger.info(f"✅ Đã đồng bộ {len(unique_convs)} hội thoại gần đây vào Dashboard")
+            return
+
+        # Xử lý song song tối đa 5 khách cùng lúc để không bị nghẽn hàng đợi
+        sem = asyncio.Semaphore(5)
+
+        async def _proc_one(cdata: dict):
+            async with sem:
+                async with AsyncSessionLocal() as task_db:
+                    await self._process_conversation(task_db, cdata, sync_only=False)
+
+        if unique_convs:
+            results = await asyncio.gather(*(_proc_one(c) for c in unique_convs), return_exceptions=True)
+            for res in results:
+                if isinstance(res, Exception):
+                    logger.error(f"Lỗi xử lý hội thoại song song: {res}")
+
+        async with AsyncSessionLocal() as db:
+            await self._check_unreplied_conversations(db)
+            await self._check_persistent_followup(db)
+            from app.services.followup_service import followup_service
+            await followup_service.run_daily_followup(db)
 
     async def _check_unreplied_conversations(self, db):
         """Nếu nhân viên không rep sau STAFF_TAKEOVER_TIMEOUT (mặc định 45 giây), bot tự rep tin khách chưa xử lý"""
@@ -144,6 +185,7 @@ class PollingWorker:
             Conversation.last_customer_message_at >= self._started_at,
         )
         convs = (await db.execute(stmt)).scalars().all()
+        targets: list[tuple[int, int]] = []
         for conv in convs:
             # Bỏ qua nếu nhân viên hoặc AI đã trả lời sau tin nhắn cuối của khách
             if conv.last_staff_message_at and conv.last_staff_message_at >= conv.last_customer_message_at:
@@ -171,7 +213,34 @@ class PollingWorker:
                 # Nếu tin nhắn đã có SĐT thì không tự động nhắn lại (để sale xử lý)
                 if re.search(AIEngine.PHONE_PATTERN, pending_msg.content or ""):
                     continue
-                await conversation_service.reply_to_pending_message(db, conv, pending_msg)
+                targets.append((conv.id, pending_msg.id))
+
+        if not targets:
+            return
+        if len(targets) == 1 or (db.bind and ":memory:" in str(db.bind.url)):
+            for conv_pk, msg_pk in targets:
+                c = await db.get(Conversation, conv_pk)
+                m = await db.get(Message, msg_pk)
+                if c and m and not m.processed:
+                    await conversation_service.reply_to_pending_message(db, c, m)
+            return
+
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+        session_factory = async_sessionmaker(bind=db.bind, class_=AsyncSession, expire_on_commit=False)
+        sem = asyncio.Semaphore(5)
+
+        async def _reply_one(conv_pk: int, msg_pk: int):
+            async with sem:
+                async with session_factory() as task_db:
+                    c = await task_db.get(Conversation, conv_pk)
+                    m = await task_db.get(Message, msg_pk)
+                    if c and m and not m.processed:
+                        await conversation_service.reply_to_pending_message(task_db, c, m)
+
+        results = await asyncio.gather(*(_reply_one(cpk, mpk) for cpk, mpk in targets), return_exceptions=True)
+        for res in results:
+            if isinstance(res, Exception):
+                logger.error(f"Lỗi rep song song unreplied: {res}")
 
     async def _check_persistent_followup(self, db):
         """Chế độ bám sát khách: khách mới đã xem tin nhắn qua 15 giây chưa rep → tự báo giá, thuyết phục & xin địa chỉ."""
@@ -193,6 +262,7 @@ class PollingWorker:
             Conversation.status.in_([ConversationStatus.AI_ACTIVE, ConversationStatus.STAFF_ACTIVE]),
         )
         convs = (await db.execute(stmt)).scalars().all()
+        followup_targets: list[tuple[int, str]] = []
         for conv in convs:
             cid = conv.pancake_conversation_id
             if cid in _persistent_follow_sent:
@@ -213,9 +283,32 @@ class PollingWorker:
                 continue
             if conv.last_customer_message_at and conv.last_customer_message_at > last_shop_at:
                 continue
+            followup_targets.append((conv.id, cid))
 
-            if await conversation_service.send_persistent_followup(db, conv):
-                _persistent_follow_sent.add(cid)
+        if not followup_targets:
+            return
+        if len(followup_targets) == 1 or (db.bind and ":memory:" in str(db.bind.url)):
+            for conv_pk, cid in followup_targets:
+                c = await db.get(Conversation, conv_pk)
+                if c and await conversation_service.send_persistent_followup(db, c):
+                    _persistent_follow_sent.add(cid)
+            return
+
+        from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+        session_factory = async_sessionmaker(bind=db.bind, class_=AsyncSession, expire_on_commit=False)
+        sem = asyncio.Semaphore(5)
+
+        async def _followup_one(conv_pk: int, cid: str):
+            async with sem:
+                async with session_factory() as task_db:
+                    c = await task_db.get(Conversation, conv_pk)
+                    if c and await conversation_service.send_persistent_followup(task_db, c):
+                        _persistent_follow_sent.add(cid)
+
+        results = await asyncio.gather(*(_followup_one(cpk, cid) for cpk, cid in followup_targets), return_exceptions=True)
+        for res in results:
+            if isinstance(res, Exception):
+                logger.error(f"Lỗi followup song song: {res}")
 
     async def _process_conversation(self, db, conv_data: dict, sync_only: bool = False):
         """Xử lý một conversation: kiểm tra tin nhắn mới"""

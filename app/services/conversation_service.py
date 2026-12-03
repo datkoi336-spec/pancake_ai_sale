@@ -209,6 +209,13 @@ class ConversationService:
         pancake_conversation_id = conv.pancake_conversation_id
         lock = get_conversation_lock(pancake_conversation_id)
         async with lock:
+            from app.models.system_log import AppSetting
+            pf_row = (
+                await db.execute(select(AppSetting).where(AppSetting.key == "persistent_follow_enabled"))
+            ).scalar_one_or_none()
+            if pf_row is not None and (pf_row.value or "").lower() != "true":
+                return False
+
             can_send, _ = await staff_control.can_ai_send(db, pancake_conversation_id)
             if not can_send or not conv.ai_enabled or conv.status not in (
                 ConversationStatus.AI_ACTIVE,
