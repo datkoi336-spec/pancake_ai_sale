@@ -224,6 +224,7 @@ class AIEngine:
         # Kiểm tra cấu hình key trước
         if not settings.is_openai_configured:
             raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+        client = self._get_client()
         kwargs: dict = {
             "model": model_name,
             "messages": messages,
