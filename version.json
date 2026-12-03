@@ -1,9 +1,9 @@
 {
-  "version": "1.0.1",
-  "released_at": "2026-12-03T02:41:18.975875+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.1/pancake_ai_sale-v1.0.1.zip",
-  "sha256": "cfa05bad1a081b11acb3ddad86f4ce1e8e597b38fb06d0e38fa3d8df1628bac0",
-  "signature": "TteyNySDzb5ha7KTXsiIHRiNLXuvCWK-4uTjsAI2H2YR7M2Y5g7Rj5W9Gu2mcTAMae9QAnfXBLccQp7t2LUODw",
-  "changelog": "Sua loi OpenAI client is not defined",
+  "version": "1.0.2",
+  "released_at": "2026-12-03T03:40:50.119749+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.2/pancake_ai_sale-v1.0.2.zip",
+  "sha256": "fb5c31f046dce2fbefa9ac2d4a42f2ae8b414b3ceec1bd6064d8c9b90fd89476",
+  "signature": "YsoRLhqpYhLYNFDrgIpNVsBZS1k5_FqUcxXFG-n5VrBWp6u64C5QHPDqjRZtUM1wBpO9cC99e8RoKPzUB7nPDA",
+  "changelog": "Bo man hinh dang nhap Dashboard",
   "min_updater_version": "1.0.0"
 }
