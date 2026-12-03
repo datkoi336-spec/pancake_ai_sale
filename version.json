@@ -1,7 +1,7 @@
 {
   "version": "1.0.1",
   "released_at": "2026-12-03T02:41:18.975875+00:00",
-  "download_url": "https://github.com/YOUR_GITHUB_USER/pancake_ai_sale/releases/download/v1.0.1/pancake_ai_sale-v1.0.1.zip",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.1/pancake_ai_sale-v1.0.1.zip",
   "sha256": "cfa05bad1a081b11acb3ddad86f4ce1e8e597b38fb06d0e38fa3d8df1628bac0",
   "signature": "TteyNySDzb5ha7KTXsiIHRiNLXuvCWK-4uTjsAI2H2YR7M2Y5g7Rj5W9Gu2mcTAMae9QAnfXBLccQp7t2LUODw",
   "changelog": "Sua loi OpenAI client is not defined",
