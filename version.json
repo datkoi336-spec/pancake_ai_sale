@@ -1,9 +1,9 @@
 {
-  "version": "1.0.4",
-  "released_at": "2026-12-03T14:51:54.006363+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.4/pancake_ai_sale-v1.0.4.zip",
-  "sha256": "2842cf8d95d453d73beae5813c67b46e06fe4dca17ca888d2de5e05615bf2d03",
-  "signature": "98HzuooGrdpypTSp-rwjKFDe9HXz2eynY8UeaucFj9aBFHYSwxMAH8jyVeoV5cvlMxlJ1sW9k2CNZPRepdyTCw",
-  "changelog": "Nang cap Follow-up 3 moc, doc anh/ghi am, tra loi binh luan FB, chan SDT",
+  "version": "1.0.5",
+  "released_at": "2026-12-04T08:28:49.844536+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.5/pancake_ai_sale-v1.0.5.zip",
+  "sha256": "a4e737b2321250c8f806003206656bdbb1f37ed1228fd4b30d8cdccf6da87d11",
+  "signature": "Cq1fPq10MbtCbGT66b2-eZg2GjtuErCtsZWQfdER4Tm9A1-dK1NGK2BnSlrqkdZ8TGXTbDRtYeEBX-0m7MhgBw",
+  "changelog": "Uu tien ma quang cao, tu dong doi API Key du phong, toi uu token Gemini",
   "min_updater_version": "1.0.0"
 }
