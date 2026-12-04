@@ -1,9 +1,9 @@
 {
-  "version": "1.0.5",
-  "released_at": "2026-12-04T08:28:49.844536+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.5/pancake_ai_sale-v1.0.5.zip",
-  "sha256": "a4e737b2321250c8f806003206656bdbb1f37ed1228fd4b30d8cdccf6da87d11",
-  "signature": "Cq1fPq10MbtCbGT66b2-eZg2GjtuErCtsZWQfdER4Tm9A1-dK1NGK2BnSlrqkdZ8TGXTbDRtYeEBX-0m7MhgBw",
-  "changelog": "Uu tien ma quang cao, tu dong doi API Key du phong, toi uu token Gemini",
+  "version": "1.0.6",
+  "released_at": "2026-12-04T16:28:28.301414+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.6/pancake_ai_sale-v1.0.6.zip",
+  "sha256": "79610bb58ab9dcb61e1f5a68ad7f22498f3fd041c92dc0e57ac8350ba787e7d1",
+  "signature": "gjQxwzz61JT5gNOWTJp4lTuucebNMdKB8hFcUmnlXqbI_wMCXG2aP_Te7leNwq5BNtplh93GBrPdQ5gJqQCoCQ",
+  "changelog": "Sua loi doc anh (import httpx) va ho tro giai ma audio MP4 qua Gemini native",
   "min_updater_version": "1.0.0"
 }
