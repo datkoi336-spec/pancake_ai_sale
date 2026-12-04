@@ -320,3 +320,83 @@ async def test_bot_stops_when_staff_or_bot_sent_phone(db_session):
         await cs._reply_to_customer_message(db_session, conv, cust_msg, cust_msg.content)
         mock_send.assert_not_awaited()
         assert cust_msg.processed is True
+
+
+@pytest.mark.asyncio
+async def test_ad_code_beats_page_greeting_code(db_session):
+    """Ad DMT33 must win even if Page greeting afterwards contains DMT53."""
+    from app.models.product import Product
+    import json
+
+    db_session.add(Product(code="DMT33", name="Bo co le DMT33", price=299000, auto_reply_template="Template DMT33"))
+    db_session.add(Product(code="DMT53", name="Den nang luong DMT53", price=199000, auto_reply_template="Template DMT53"))
+    conv = Conversation(
+        pancake_conversation_id="AD_VS_GREETING",
+        page_id="page1",
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+    )
+    db_session.add(conv)
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    now = datetime.utcnow()
+    # 1. Older Ad DMT33
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="[Quảng cáo/Đính kèm]: DMT33/ Bo co le",
+        raw_payload=json.dumps({"ad_id": "120252100052220267", "attachments": []}),
+        processed=True,
+        created_at=now - timedelta(seconds=20),
+    ))
+    # 2. Newer Page greeting containing DMT53 with empty attachments
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="ສະບາຍດີ! ເຮົາສາມາດຊ່ວຍຫຍັງທ່ານໄດ້ແດ່? DMT53",
+        raw_payload=json.dumps({"message": "ສະບາຍດີ! ເຮົາສາມາດຊ່ວຍຫຍັງທ່ານໄດ້ແດ່? DMT53", "attachments": []}),
+        processed=True,
+        created_at=now - timedelta(seconds=10),
+    ))
+    cust_msg = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="ສິນຄ້າຊິ້ນນີ້ລາຄາເທົ່າໃດ?",
+        processed=False,
+        created_at=now,
+    )
+    db_session.add(cust_msg)
+    await db_session.commit()
+    await db_session.refresh(cust_msg)
+
+    cs = ConversationService()
+    with patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
+        await cs._reply_to_customer_message(db_session, conv, cust_msg, cust_msg.content)
+        mock_send.assert_awaited()
+        sent_text = mock_send.await_args_list[0].args[1]
+        assert "DMT33" in sent_text
+
+
+@pytest.mark.asyncio
+async def test_ai_engine_auto_rotates_on_quota_error():
+    from app.services.ai_engine import AIEngine, settings as ai_settings
+
+    eng = AIEngine()
+    called_keys = []
+
+    async def fake_complete(model_name, messages, max_tokens, temperature, json_mode=False, api_key=""):
+        called_keys.append(api_key)
+        if api_key == "KEY_1_EXHAUSTED":
+            raise RuntimeError("429 quota exceeded")
+        return "ສະບາຍດີ"
+
+    with (
+        patch.object(ai_settings, "OPENAI_API_KEY", "KEY_1_EXHAUSTED"),
+        patch.object(ai_settings, "OPENAI_API_KEYS", "KEY_2_BACKUP"),
+        patch.object(eng, "_chat_complete", side_effect=fake_complete),
+    ):
+        text, _ = await eng._chat_with_fallback([{"role": "user", "content": "hi"}], 10, 0)
+        assert text == "ສະບາຍດີ"
+        assert called_keys == ["KEY_1_EXHAUSTED", "KEY_2_BACKUP"]
+        assert eng._active_key_index == 1

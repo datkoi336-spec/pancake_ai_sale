@@ -103,6 +103,8 @@ class AIEngine:
 
     def __init__(self):
         self._client: Optional[AsyncOpenAI] = None
+        self._clients_by_key: dict[str, AsyncOpenAI] = {}
+        self._active_key_index: int = 0
 
     def _use_anthropic_messages(self) -> bool:
         key = (settings.OPENAI_API_KEY or "").strip()
@@ -122,7 +124,7 @@ class AIEngine:
                 "claude-sonnet-4-6",
             ]
         elif "generativelanguage.googleapis.com" in base:
-            fallbacks = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+            fallbacks = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
         else:
             fallbacks = ["gpt-4o-mini", "gpt-4o"]
 
@@ -139,23 +141,43 @@ class AIEngine:
         temperature: float,
         json_mode: bool = False,
     ) -> tuple[str, str]:
-        """Thử lần lượt các model; nếu model hiện tại lỗi sẽ tự chuyển sang model dự phòng."""
+        """Thử lần lượt các API Key & model; nếu hết quota/lỗi sẽ tự đổi sang API Key tiếp theo."""
+        keys = settings.get_openai_api_keys()
+        if not keys:
+            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+
+        total_keys = len(keys)
+        start_k = self._active_key_index % total_keys
         last_err = None
-        for idx, model_name in enumerate(self._get_models_to_try()):
-            try:
-                text = await self._chat_complete(
-                    model_name=model_name,
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    json_mode=json_mode,
-                )
-                if idx > 0:
-                    logger.warning(f"🔄 Model chính lỗi → đã tự động chuyển sang model {model_name}")
-                return text, model_name
-            except Exception as e:
-                last_err = e
-                logger.warning(f"AI API error (model={model_name}, attempt={idx + 1}): {e}")
+
+        for offset in range(total_keys):
+            k_idx = (start_k + offset) % total_keys
+            api_key = keys[k_idx]
+            for m_idx, model_name in enumerate(self._get_models_to_try()):
+                try:
+                    text = await self._chat_complete(
+                        model_name=model_name,
+                        messages=messages,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        json_mode=json_mode,
+                        api_key=api_key,
+                    )
+                    if k_idx != self._active_key_index:
+                        self._active_key_index = k_idx
+                        logger.warning(f"🔄 Đã tự động chuyển sang API Key #{k_idx + 1} (model={model_name})")
+                    elif m_idx > 0:
+                        logger.warning(f"🔄 Model chính lỗi → đã tự động chuyển sang model {model_name}")
+                    return text, model_name
+                except Exception as e:
+                    last_err = e
+                    err_low = str(e).lower()
+                    logger.warning(f"AI API error (key=#{k_idx + 1}, model={model_name}, attempt={m_idx + 1}): {e}")
+                    if total_keys > 1 and any(
+                        tok in err_low
+                        for tok in ("429", "403", "401", "quota", "rate_limit", "limit_exceeded", "permission")
+                    ):
+                        break
         raise RuntimeError(str(last_err or "Không gọi được model AI nào"))
 
     async def _chat_complete(
@@ -165,10 +187,13 @@ class AIEngine:
         max_tokens: int,
         temperature: float,
         json_mode: bool = False,
+        api_key: str = "",
     ) -> str:
         """Gọi AI thống nhất: hỗ trợ cả OpenAI-compatible và Anthropic /v1/messages (1gw.gwai.cloud)."""
-        if not settings.is_openai_configured:
+        keys = settings.get_openai_api_keys()
+        if not keys:
             raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+        active_key = (api_key or keys[self._active_key_index % len(keys)]).strip()
 
         if self._use_anthropic_messages():
             import httpx
@@ -208,7 +233,7 @@ class AIEngine:
                 resp = await hc.post(
                     url,
                     headers={
-                        "x-api-key": settings.OPENAI_API_KEY.strip(),
+                        "x-api-key": active_key,
                         "anthropic-version": "2023-06-01",
                         "Content-Type": "application/json",
                     },
@@ -221,10 +246,7 @@ class AIEngine:
                 text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
                 return text.strip()
 
-        # Kiểm tra cấu hình key trước
-        if not settings.is_openai_configured:
-            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
-        client = self._get_client()
+        client = self._get_client(active_key)
         kwargs: dict = {
             "model": model_name,
             "messages": messages,
@@ -236,16 +258,19 @@ class AIEngine:
         response = await client.chat.completions.create(**kwargs)
         return (response.choices[0].message.content or "").strip()
 
-    def _get_client(self) -> AsyncOpenAI:
-        if self._client is None:
-            if not settings.is_openai_configured:
-                raise ValueError(
-                    "⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env"
-                )
-            kwargs = {"api_key": settings.OPENAI_API_KEY}
+    def _get_client(self, api_key: str = "") -> AsyncOpenAI:
+        keys = settings.get_openai_api_keys()
+        if not keys:
+            raise ValueError(
+                "⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env"
+            )
+        target_key = (api_key or keys[self._active_key_index % len(keys)]).strip()
+        if target_key not in self._clients_by_key:
+            kwargs: dict = {"api_key": target_key}
             if settings.OPENAI_BASE_URL:
                 kwargs["base_url"] = settings.OPENAI_BASE_URL.strip()
-            self._client = AsyncOpenAI(**kwargs)
+            self._clients_by_key[target_key] = AsyncOpenAI(**kwargs)
+        self._client = self._clients_by_key[target_key]
         return self._client
 
     def detect_language(self, text: str) -> Language:

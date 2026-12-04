@@ -443,21 +443,35 @@ class ConversationService:
                 hist_stmt = (
                     select(Message.sender, Message.content, Message.raw_payload)
                     .where(Message.conversation_id == conv.id)
-                    .order_by(Message.created_at.asc())
-                    .limit(10)
+                    .order_by(Message.created_at.desc())
+                    .limit(20)
                 )
                 hist_rows = (await db.execute(hist_stmt)).all()
-                # Pass 1: Ưu tiên đọc từ bài quảng cáo / đính kèm
+                # Pass 1a: Ưu tiên đọc từ bài quảng cáo thực sự (có [Quảng cáo/Đính kèm], ad_id, hoặc post_attachments)
                 for h_sender, h_content, h_raw in hist_rows:
-                    att_src = ""
-                    if h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"):
-                        att_src = h_content
-                    if h_raw:
-                        att_src += "\n" + h_raw
-                    if att_src.strip():
+                    is_ad_msg = (
+                        (h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"))
+                        or (h_raw and ("ad_id" in h_raw or "post_attachments" in h_raw))
+                    )
+                    if not is_ad_msg:
+                        continue
+                    att_src = f"{h_content or ''}\n{h_raw or ''}".strip()
+                    if att_src:
                         matched_product = await product_service.find_product_in_text(db, "", att_src)
                         if matched_product:
                             break
+                # Pass 1b: Fallback đọc từ raw_payload (bỏ qua câu chào tự động của Page)
+                if not matched_product:
+                    for h_sender, h_content, h_raw in hist_rows:
+                        txt_low = (h_content or "").lower()
+                        if h_sender == MessageSender.STAFF and (
+                            "ຊ່ວຍຫຍັງ" in txt_low or "giúp gì" in txt_low
+                        ):
+                            continue
+                        if h_raw:
+                            matched_product = await product_service.find_product_in_text(db, "", h_raw)
+                            if matched_product:
+                                break
                 # Pass 2: Tìm trong tin nhắn khách hàng
                 if not matched_product:
                     for h_sender, h_content, _ in hist_rows:

@@ -61,9 +61,10 @@ class Settings(BaseSettings):
     # ── OpenAI / Gemini (OpenAI-compatible) ──────────────────────────────
     # Lấy từ: platform.openai.com hoặc aistudio.google.com/apikey
     OPENAI_API_KEY: str = ""
+    OPENAI_API_KEYS: str = ""  # Danh sách key dự phòng, phân cách bằng dấu phẩy
     OPENAI_BASE_URL: str = ""  # Để trống = OpenAI; Gemini = https://generativelanguage.googleapis.com/v1beta/openai/
     OPENAI_MODEL: str = "gpt-4o-mini"
-    OPENAI_MAX_TOKENS: int = 1000
+    OPENAI_MAX_TOKENS: int = 500
     OPENAI_TEMPERATURE: float = 0.7
 
     # ── Telegram ─────────────────────────────────────────────────────────
@@ -78,7 +79,7 @@ class Settings(BaseSettings):
     # Polling interval khi không dùng webhook (giây)
     POLLING_INTERVAL: int = 10
     # Số tin nhắn lịch sử tối đa đưa vào context AI
-    MAX_HISTORY_MESSAGES: int = 20
+    MAX_HISTORY_MESSAGES: int = 8
 
     # ── Rate limiting ────────────────────────────────────────────────────
     # Khoảng cách tối thiểu giữa 2 tin nhắn AI cùng conversation (giây)
@@ -116,9 +117,21 @@ class Settings(BaseSettings):
     def is_pancake_configured(self) -> bool:
         return bool(self.get_pancake_pages())
 
+    def get_openai_api_keys(self) -> list[str]:
+        """Trả về danh sách API Key AI hợp lệ (chính + dự phòng, bỏ trùng)."""
+        raw_items = [self.OPENAI_API_KEY] + (self.OPENAI_API_KEYS or "").replace("\n", ",").split(",")
+        keys: list[str] = []
+        seen: set[str] = set()
+        for k in raw_items:
+            clean = (k or "").strip()
+            if clean and not clean.startswith("your_") and clean not in seen:
+                seen.add(clean)
+                keys.append(clean)
+        return keys
+
     @property
     def is_openai_configured(self) -> bool:
-        return bool(self.OPENAI_API_KEY)
+        return bool(self.get_openai_api_keys())
 
     @property
     def is_telegram_configured(self) -> bool:
