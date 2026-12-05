@@ -1,9 +1,9 @@
 {
-  "version": "1.0.8",
-  "released_at": "2026-12-05T08:41:42.356408+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.8/pancake_ai_sale-v1.0.8.zip",
-  "sha256": "7c380c4f76e257ccb5a9274193d2df5d63b0e337d9b5826a79d3e8f55027f0dd",
-  "signature": "I53P184_JI4DbIMAkFxIj52OzWHXSq6H1QX0ZX_lIEMH70tqz-c08Z-RadbhO36Pxdl0L3DR8fzIhhoUUy0eBg",
-  "changelog": "Toi uu token AI, them anh cho 3 moc Follow-up",
+  "version": "1.0.9",
+  "released_at": "2026-12-05T09:01:46.882701+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.9/pancake_ai_sale-v1.0.9.zip",
+  "sha256": "60a0220825a1802d8516272cf52d3c373330d79c83f38ce65948f02d17e7acdc",
+  "signature": "5LyyZuiY5QSCSKv2EAL-PHqCOIoli8nTvsn5HvZqMlUcQbe_uV1my5cX9LHl8Bfm6ISlPdRPIBTIKe9B6aBsDw",
+  "changelog": "Bo qua tin chao tu dong cua Page de bot gui dung mau va anh theo ma quang cao",
   "min_updater_version": "1.0.0"
 }
