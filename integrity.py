@@ -61,10 +61,17 @@ def _collect_code_files(root_dir: Path) -> dict[str, str]:
 
 def generate_integrity_manifest(root_dir: Path, priv_key_path: Path) -> Path:
     """Sign all code files in root_dir and write integrity.sig."""
-    if not priv_key_path.exists():
-        raise FileNotFoundError(f"Khong tim thay private key tai {priv_key_path}")
-    with open(priv_key_path, "rb") as f:
-        priv = serialization.load_pem_private_key(f.read(), password=None)
+    import os
+    pem_env = os.environ.get("RELEASE_PRIVATE_KEY_PEM", "").strip()
+    if pem_env:
+        priv = serialization.load_pem_private_key(pem_env.encode("utf-8"), password=None)
+    elif priv_key_path.exists():
+        with open(priv_key_path, "rb") as f:
+            priv = serialization.load_pem_private_key(f.read(), password=None)
+    else:
+        raise FileNotFoundError(
+            f"Khong tim thay private key tai {priv_key_path} va khong co bien moi truong RELEASE_PRIVATE_KEY_PEM"
+        )
 
     files = _collect_code_files(root_dir)
     payload_bytes = json.dumps(files, sort_keys=True, separators=(",", ":")).encode("utf-8")

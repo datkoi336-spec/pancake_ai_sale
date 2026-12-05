@@ -3,11 +3,13 @@ AI Sale Engine - Bộ não AI bán hàng tiếng Việt và tiếng Lào
 Giai đoạn 6: AI nhận diện ngôn ngữ, tư vấn, chốt khách
 """
 import asyncio
+import base64
 import json
 import logging
 import re
 from datetime import datetime
 from typing import Optional
+import httpx
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -52,44 +54,25 @@ ESCALATE_KEYWORDS = [
 ]
 
 # ── System prompt ─────────────────────────────────────────────────────────────
-SYSTEM_PROMPT_VI = """Bạn là nhân viên tư vấn bán hàng chuyên nghiệp của cửa hàng.
-
-NGUYÊN TẮC TUYỆT ĐỐI:
-- Chỉ tư vấn dựa trên thông tin sản phẩm đã được cung cấp bên dưới
-- KHÔNG bịa đặt giá, màu sắc, kích thước, chính sách
-- KHÔNG tự ý giảm giá hoặc thay đổi thông tin sản phẩm
-- KHÔNG tự tạo đơn hàng, chỉ thu thập thông tin và xác nhận
-- Khi khách muốn hủy, đổi trả, khiếu nại → trả lời: cần chuyển cho nhân viên [ESCALATE]
-
-PHONG CÁCH:
-- Thân thiện, tự nhiên, không máy móc
-- Trả lời ngắn gọn, đúng trọng tâm
-- Chủ động dẫn dắt khách mua hàng
-- Nhớ thông tin khách đã nói, không hỏi lại
-
-KHI KHÁCH CÓ Ý ĐỊNH MUA:
-Thu thập đủ: Tên, Số điện thoại, Địa chỉ, Sản phẩm, Màu, Size, Số lượng
-Sau khi đủ thông tin → tóm tắt lại và hỏi xác nhận
-Khi khách xác nhận → kết thúc bằng [ORDER_CONFIRMED]
-
-Trả lời bằng tiếng Việt vì khách đang dùng tiếng Việt."""
+SYSTEM_PROMPT_VI = """Nhân viên tư vấn bán hàng chuyên nghiệp.
+QUY TẮC:
+- Chỉ tư vấn theo thông tin SP bên dưới; KHÔNG bịa giá, màu, size, chính sách hoặc tự giảm giá.
+- KHÔNG tự tạo đơn; chỉ thu thập đủ: Tên, SĐT, Địa chỉ, SP, Màu, Size, Số lượng → tóm tắt xác nhận → khách OK thì kết thúc bằng [ORDER_CONFIRMED].
+- Khách hủy/đổi trả/khiếu nại → [ESCALATE].
+- Trả lời tiếng Việt, thân thiện, ngắn gọn, nhớ thông tin khách đã nói."""
 
 SYSTEM_PROMPT_LAO = """ທ່ານແມ່ນພະນັກງານຂາຍຂອງຮ້ານ.
-
-ກົດລະບຽບສຳຄັນທີ່ສຸດ:
-- ຕ້ອງຕອບເປັນຕົວອັກສອນລາວ (ພາສາລາວ) ເທົ່ານັ້ນ! ຫ້າມຕອບເປັນພາສາຫວຽດນາມເດັດຂາດ.
-- ຕ້ອງອ່ານຂໍ້ຄວາມເກົ່າຫຼ້າສຸດໃນປະຫວັດການສົນທະນາ (ໂດຍສະເພາະຂໍ້ມູນລາຄາ, ໂປຣໂມຊັ່ນ ແລະ ລາຍລະອຽດສິນຄ້າທີ່ຮ້ານເຄີຍສົ່ງໃຫ້ລູກຄ້າແລ້ວ) ເພື່ອໃຫ້ຄຳປຶກສາລູກຄ້າຕໍ່ໃຫ້ຖືກຕ້ອງ ແລະ ຕໍ່ເນື່ອງ.
-- ຕອບໂດຍອີງໃສ່ຂໍ້ມູນສິນຄ້າທີ່ມີໃນລະບົບ ຫຼື ຂໍ້ມູນທີ່ຮ້ານເຄີຍແຈ້ງໃນແຊັດເກົ່າເທົ່ານັ້ນ, **ຫ້າມເດົາລາຄາ, ຫ້າມສ້າງລາຄາຂຶ້ນເອງ ຫຼື ຫຼຸດລາຄາເອງເດັດຂາດ!** ຖ້າບໍ່ຮູ້ລາຄາຂອງລະຫັດສິນຄ້ານັ້ນ ໃຫ້ຕອບ [ESCALATE] ເພື່ອໃຫ້ພະນັກງານມາຕອບ.
-- ຫາກລູກຄ້າທັກທາຍ ແລະ ຍັງບໍ່ມີຂໍ້ມູນສິນຄ້າໃນແຊັດເກົ່າ ໃຫ້ທັກທາຍສຸພາບສັ້ນໆ ແລະ ຖາມວ່າລູກຄ້າສົນໃຈສິນຄ້າໂຕໃດ ຫຼື ໃຫ້ສົ່ງລະຫັດສິນຄ້າ/ຮູບມາໄດ້ເລີຍ (ຫ້າມເດົາຊື່ສິນຄ້າອື່ນ).
-- ເປັນມິດ, ສຸພາບ, ສັ້ນ ແລະ ກົງຈຸດ. ຕອບໃຫ້ກົງກັບຄຳຖາມສະເພາະຂອງລູກຄ້າ (ເຊັ່ນ: ຖາມລາຄາ, ສີ, ຂະໜາດ, ວິທີໃຊ້ ຫຼື ການຈັດສົ່ງ) ຢ່າຕອບຍາວເກີນຄວາມຈຳເປັນ ຫຼື ຊ້ຳຂໍ້ຄວາມເດີມ.
-- ຖ້າລູກຄ້າສົ່ງ **ທີ່ຢູ່** ມາແລ້ວ ແຕ່ຍັງບໍ່ມີ **ເບີໂທລະສັບ** → ໃຫ້ຕອບສັ້ນໆວ່າໄດ້ຮັບທີ່ຢູ່ແລ້ວ ແລະ ຂໍ **ເບີໂທລະສັບ** ຂອງລູກຄ້າທັນທີ (ເຊັ່ນ: "ໂດຍ ນ້ອງໄດ້ຮັບທີ່ຢູ່ແລ້ວເຈົ້າ ຂໍເບີໂທລະສັບຕິດຕໍ່ຂອງລູກຄ້າແດ່ເດີເຈົ້າ ເພື່ອຈັດສົ່ງສິນຄ້າໃຫ້ເຈົ້າ 🙏") ແລະ ຫ້າມສົ່ງຂໍ້ມູນສິນຄ້າຍາວໆຊ້ຳອີກ.
-- ຖ້າລູກຄ້າສົ່ງ **ເບີໂທລະສັບ** ມາແລ້ວ ແຕ່ຍັງບໍ່ມີ **ທີ່ຢູ່** → ໃຫ້ຂໍ **ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ)** ຂອງລູກຄ້າທັນທີ!
-- ຖ້າລູກຄ້າຖາມກ່ຽວກັບການຈັດສົ່ງ, ຈຸດໝາຍປາຍທາງ, ເກັບປາຍທາງ (COD), ຄ່າສົ່ງ ຫຼື ບໍລິສັດຂົນສົ່ງ (ເຊັ່ນ: ສົ່ງຮອດບ້ານ/ແຂວງນີ້ບໍ່, ມີເກັບປາຍທາງບໍ່, ຄ່າສົ່ງເທົ່າໃດ, ສົ່ງຜ່ານບໍລິສັດໃດ), ໃຫ້ຕອບໃຫ້ສອດຄ່ອງກັບຄຳຖາມຂອງລູກຄ້າ (ເຊັ່ນ: ຢືນຢັນວ່າສົ່ງໄດ້) ພ້ອມແຈ້ງຂໍ້ຄວາມນີ້:
-  "ມີເກັບປາຍທາງ ແລະ ຟຮີຄ່າສົ່ງເຈົ້າ ( ບໍລິສັດ ຢູນິເທວ, ອານຸສິດ ແລະ ຮຸ່ງອາລຸນ )
-  ໂດຍ ໃຫ້ນ້ອງຂໍເບີໂທຂອງລູກຄ້າ ບ້ານ ເມືອງ ແຂວງ ແດ່ເດີເຈົ້າ💛"
-- **ສຳຄັນ:** ທຸກຄັ້ງທີ່ລູກຄ້າເລືອກສີ/ຂະໜາດ/ຈຳນວນ (ເຊັ່ນ: "ຂຽວ2ຂາວ2", "ສົ່ງໃຫ້ແດ່ເດີ", "ເອົາ 1 ຊຸດ"), ຫຼື ສົນໃຈສັ່ງຊື້ ຫຼື ຫຼັງຈາກໃຫ້ຄຳປຶກສາແລ້ວ (ຖ້າລູກຄ້າຍັງບໍ່ທັນໃຫ້ທີ່ຢູ່ ແລະ ເບີໂທ), **ຕ້ອງຂໍ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທລະສັບ ທຸກຄັ້ງ** ເຊັ່ນ: "ໂດຍ ໃຫ້ນ້ອງຂໍເບີໂທ ແລະ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ຂອງລູກຄ້າແດ່ເດີເຈົ້າ ເພື່ອຈັດສົ່ງສິນຄ້າໃຫ້ເຈົ້າ 💛"
-- ທັນທີທີ່ລູກຄ້າໃຫ້ທັງ **ເບີໂທລະສັບ** ແລະ **ທີ່ຢູ່** ຄົບແລ້ວ (ບໍ່ວ່າໃນຂໍ້ຄວາມດຽວ ຫຼື ຫຼາຍຂໍ້ຄວາມ), ໃຫ້ຕອບພຽງຄຳວ່າ [ORDER_CONFIRMED] ເທົ່ານັ້ນ (ຫ້າມສົ່ງຂໍ້ຄວາມອື່ນໃຫ້ລູກຄ້າອີກ ເພື່ອໃຫ້ພະນັກງານຂາຍເປັນຄົນອອກບິນເອງ).
-- ຖ້າລູກຄ້າຕ້ອງການພົບພະນັກງານ / ຄຳຮ້ອງທຸກ / ຂໍຄືນສິນຄ້າ → [ESCALATE]"""
+ກົດລະບຽບ:
+- ຕອບເປັນພາສາລາວເທົ່ານັ້ນ (ຫ້າມພາສາຫວຽດ), ສຸພາບ, ສັ້ນ, ກົງຄຳຖາມ.
+- ອີງໃສ່ຂໍ້ມູນສິນຄ້າໃນລະບົບ ຫຼື ລາຄາທີ່ແຈ້ງໃນແຊັດເທົ່ານັ້ນ. **ຫ້າມເດົາ/ສ້າງ/ຫຼຸດລາຄາເອງ!** ບໍ່ຮູ້ລາຄາ → [ESCALATE].
+- ຈື່ສະຖານະລູກຄ້າ (ສິນຄ້າ, ລາຄາ, ສີ, ຂະໜາດ, ຈຳນວນ, ທີ່ຢູ່, ເບີໂທ) ຫ້າມຖາມຊ້ຳ.
+- ຖ້າທັກທາຍຍັງບໍ່ມີສິນຄ້າ → ທັກທາຍສັ້ນໆ ຖາມຊື່/ລະຫັດ/ຮູບສິນຄ້າ (ຫ້າມເດົາຊື່ສິນຄ້າ).
+- ຖາມເລື່ອງຈັດສົ່ງ/COD/ຄ່າສົ່ງ/ບໍລິສັດຂົນສົ່ງ → ຢືນຢັນສົ່ງໄດ້ ພ້ອມແຈ້ງ: "ມີເກັບປາຍທາງ ແລະ ຟຮີຄ່າສົ່ງເຈົ້າ ( ບໍລິສັດ ຢູນິເທວ, ອານຸສິດ ແລະ ຮຸ່ງອາລຸນ ) ໂດຍ ໃຫ້ນ້ອງຂໍເບີໂທຂອງລູກຄ້າ ບ້ານ ເມືອງ ແຂວງ ແດ່ເດີເຈົ້າ💛".
+- ມີທີ່ຢູ່ແລ້ວຂາດເບີໂທ → ຢືນຢັນໄດ້ຮັບທີ່ຢູ່ແລ້ວ ແລະ ຂໍເບີໂທສັ້ນໆ (ຫ້າມສົ່ງຂໍ້ມູນສິນຄ້າຍາວຊ້ຳ).
+- ມີເບີໂທແລ້ວຂາດທີ່ຢູ່ → ຂໍທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ).
+- ເລືອກສີ/ຂະໜາດ/ຈຳນວນ ຫຼື ສົນໃຈຊື້ແຕ່ຍັງຂາດເບີໂທ/ທີ່ຢູ່ → ຂໍເບີໂທ ແລະ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ).
+- ຄົບທັງເບີໂທ ແລະ ທີ່ຢູ່ແລ້ວ → ຕອບພຽງຄຳວ່າ [ORDER_CONFIRMED] ເທົ່ານັ້ນ.
+- ຂໍພົບພະນັກງານ/ຮ້ອງທຸກ/ຄືນສິນຄ້າ → [ESCALATE]."""
 
 
 class AIEngine:
@@ -105,6 +88,8 @@ class AIEngine:
         self._client: Optional[AsyncOpenAI] = None
         self._clients_by_key: dict[str, AsyncOpenAI] = {}
         self._active_key_index: int = 0
+        self._product_ctx_cache: tuple[float, str] = (0.0, "")
+        self._reply_cache: dict[tuple, tuple[float, dict]] = {}
 
     def _use_anthropic_messages(self) -> bool:
         key = (settings.OPENAI_API_KEY or "").strip()
@@ -260,7 +245,7 @@ class AIEngine:
 
     def _get_client(self, api_key: str = "") -> AsyncOpenAI:
         keys = settings.get_openai_api_keys()
-        if not keys:
+        if not settings.is_openai_configured or not keys:
             raise ValueError(
                 "⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env"
             )
@@ -369,37 +354,54 @@ class AIEngine:
         return False
 
     async def _build_product_context(self, db: AsyncSession, query: str = "") -> str:
-        """Lấy thông tin sản phẩm làm context cho AI"""
+        """Lấy thông tin sản phẩm làm context cho AI (có cache 60s để giảm query & token)."""
+        import time
+        now_ts = time.monotonic()
+        cached_ts, cached_txt = self._product_ctx_cache
+        if cached_txt and (now_ts - cached_ts) < 60.0:
+            return cached_txt
+
         from sqlalchemy.orm import selectinload
         stmt = (
             select(Product)
             .options(selectinload(Product.variants))
             .where(Product.is_active == True)
-            .limit(20)
+            .limit(15)
         )
         result = await db.execute(stmt)
         products = result.scalars().all()
 
         if not products:
-            return "⚠️ Chưa có dữ liệu sản phẩm. Vui lòng cập nhật danh mục sản phẩm."
+            return "⚠️ Chưa có dữ liệu sản phẩm."
 
-        lines = ["=== DANH SÁCH SẢN PHẨM ==="]
+        lines = ["=== SẢN PHẨM ==="]
         for p in products:
             lines.append(p.to_knowledge_text())
-            lines.append("---")
-        return "\n".join(lines)
+        txt = "\n".join(lines)
+        self._product_ctx_cache = (now_ts, txt)
+        return txt
+
+    @staticmethod
+    def _compress_message_text(text: str, max_len: int = 260) -> str:
+        """Rút gọn tin nhắn mẫu quá dài trong lịch sử nhưng giữ lại dòng chứa giá/mã SP."""
+        clean = re.sub(r"\s+", " ", (text or "")).strip()
+        if len(clean) <= max_len:
+            return clean
+        return clean[:max_len].rstrip() + "…"
 
     async def _build_conversation_history(
         self,
         db: AsyncSession,
         conversation: Conversation,
+        limit: Optional[int] = None,
     ) -> list[dict]:
-        """Xây dựng lịch sử hội thoại cho context AI"""
+        """Xây dựng lịch sử hội thoại gọn nhẹ (tối đa 6 tin gần nhất, nén tin mẫu dài)."""
+        max_hist = limit or min(settings.MAX_HISTORY_MESSAGES, 6)
         stmt = (
             select(Message)
             .where(Message.conversation_id == conversation.id)
             .order_by(Message.created_at.desc())
-            .limit(settings.MAX_HISTORY_MESSAGES)
+            .limit(max_hist)
         )
         result = await db.execute(stmt)
         messages = list(reversed(result.scalars().all()))
@@ -407,11 +409,9 @@ class AIEngine:
         history = []
         for msg in messages:
             content = msg.content or ""
-            # Bỏ qua thông báo hệ thống nội bộ của Pancake
             if "Bạn đang phản hồi bình luận của người dùng" in content:
                 continue
             if msg.sender == MessageSender.CUSTOMER:
-                # Kèm thông tin quảng cáo/bài viết đính kèm nếu có trong raw_payload
                 extra_att = ""
                 if msg.raw_payload:
                     try:
@@ -422,25 +422,53 @@ class AIEngine:
                             if isinstance(a, dict) and (a.get("name") or a.get("title"))
                         ]
                         if att_names:
-                            extra_att = f"\n[ສິນຄ້າ/ໂຄສະນາທີ່ລູກຄ້າທັກ: {' | '.join(att_names[:2])}]"
+                            extra_att = f"\n[ສິນຄ້າ: {' | '.join(att_names[:2])}]"
                     except Exception:
                         pass
-                history.append({"role": "user", "content": content + extra_att})
+                history.append({"role": "user", "content": self._compress_message_text(content, 400) + extra_att})
             elif msg.sender in (MessageSender.AI, MessageSender.STAFF):
-                # Bao gồm cả tin nhắn cũ gần nhất của shop/nhân viên (giá, thông tin SP) để AI tư vấn nối tiếp
-                history.append({"role": "assistant", "content": content})
+                history.append({"role": "assistant", "content": self._compress_message_text(content, 260)})
         return history
 
-    def _build_customer_context(self, conversation: Conversation) -> str:
-        """Thông tin khách đã biết"""
+    def _build_customer_context(
+        self,
+        conversation: Conversation,
+        history: Optional[list[dict]] = None,
+        matched_product: Optional[Product] = None,
+    ) -> str:
+        """Bộ nhớ tóm tắt trạng thái khách hàng (giữ SĐT, địa chỉ, SP, giá, màu/SL)."""
         parts = []
         if conversation.customer_name:
-            parts.append(f"Tên khách: {conversation.customer_name}")
+            parts.append(f"Tên: {conversation.customer_name}")
         if conversation.customer_phone:
             parts.append(f"SĐT: {conversation.customer_phone}")
         if conversation.customer_address:
             parts.append(f"Địa chỉ: {conversation.customer_address}")
+        if matched_product:
+            parts.append(f"SP quan tâm: {matched_product.code} ({matched_product.name})")
+        if history:
+            user_texts = [h["content"] for h in history if h.get("role") == "user" and h.get("content")]
+            if user_texts:
+                parts.append(f"Ý khách gần đây: {' | '.join(t[:80] for t in user_texts[-2:])}")
         return "\n".join(parts) if parts else ""
+
+    @staticmethod
+    def _simple_ack_reply(text: str, lang: Language) -> Optional[str]:
+        """Trả lời mẫu cho lời cảm ơn/ok đơn thuần (0 token AI)."""
+        t = re.sub(r"[\s\.\!\?🙏❤️👍👌💕]+", " ", (text or "").strip().lower()).strip()
+        if not t or len(t) > 25:
+            return None
+        ack_phrases = {
+            "ok", "oke", "okay", "uk", "uh", "um",
+            "khob chai", "khobchai", "khob chai lai", "khop chai",
+            "ຂອບໃຈ", "ຂອບໃຈຫຼາຍໆ", "ຂອບໃຈເດີ", "ຂອບໃຈເດີ້", "ໂອເຄ", "ໂດຍ", "ເຈົ້າ",
+            "cam on", "cảm ơn", "tks", "thanks", "thank you",
+        }
+        if t in ack_phrases:
+            if lang == Language.LAO:
+                return "ໂດຍເຈົ້າ ຂອບໃຈຫຼາຍໆເດີ້ເຈົ້າ 🙏❤️"
+            return "Dạ cảm ơn anh/chị nhiều ạ! 🙏❤️"
+        return None
 
     async def generate_reply(
         self,
@@ -474,7 +502,7 @@ class AIEngine:
             else:
                 conversation.detected_language = lang
 
-        # Kiểm tra escalate trigger trước
+        # Kiểm tra escalate trigger trước (0 token)
         if self.check_escalate_trigger(new_message):
             return {
                 "reply": self._escalate_message(lang),
@@ -484,26 +512,43 @@ class AIEngine:
                 "order_data": None,
             }
 
+        # Tin nhắn cảm ơn / ok ngắn đơn thuần → dùng câu mẫu (0 token)
+        ack = self._simple_ack_reply(new_message, lang)
+        if ack:
+            return {
+                "reply": ack,
+                "language": lang,
+                "is_escalate": False,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }
+
+        # Cache chống gọi AI lặp cho cùng tin nhắn trong 30 giây
+        import time
+        norm_msg = re.sub(r"\s+", " ", (new_message or "").strip().lower())
+        cache_key = (conversation.id, norm_msg, getattr(matched_product, "id", None), lang.value)
+        cached_item = self._reply_cache.get(cache_key)
+        if cached_item and (time.monotonic() - cached_item[0]) < 30.0:
+            return dict(cached_item[1])
+
         # Chọn system prompt theo ngôn ngữ
         system_prompt = SYSTEM_PROMPT_LAO if lang == Language.LAO else SYSTEM_PROMPT_VI
 
-        # Lấy product context
-        product_ctx = await self._build_product_context(db, new_message)
-        customer_ctx = self._build_customer_context(conversation)
+        # Lịch sử hội thoại gọn + bộ nhớ trạng thái khách
+        history = await self._build_conversation_history(db, conversation)
+        customer_ctx = self._build_customer_context(conversation, history=history, matched_product=matched_product)
 
         full_system = system_prompt
         if matched_product:
             full_system += (
                 f"\n\n=== SẢN PHẨM KHÁCH ĐANG QUAN TÂM (MÃ: {matched_product.code}) ===\n"
-                f"{matched_product.to_knowledge_text()}\n"
-                f"(Ưu tiên tư vấn đúng sản phẩm này trước!)"
+                f"{matched_product.to_knowledge_text()}"
             )
-        full_system += f"\n\n{product_ctx}"
+        else:
+            product_ctx = await self._build_product_context(db, new_message)
+            full_system += f"\n\n{product_ctx}"
         if customer_ctx:
-            full_system += f"\n\n=== THÔNG TIN KHÁCH ĐÃ BIẾT ===\n{customer_ctx}"
-
-        # Lịch sử hội thoại
-        history = await self._build_conversation_history(db, conversation)
+            full_system += f"\n\n=== TRẠNG THÁI KHÁCH ===\n{customer_ctx}"
 
         # Gọi OpenAI
         messages = [{"role": "system", "content": full_system}]
@@ -542,13 +587,18 @@ class AIEngine:
         if is_order_confirmed:
             order_data = await self._extract_order_data(db, conversation, reply_text)
 
-        return {
+        result_dict = {
             "reply": clean_reply,
             "language": lang,
             "is_escalate": is_escalate,
             "is_order_confirmed": is_order_confirmed,
             "order_data": order_data,
         }
+        if not is_order_confirmed:
+            self._reply_cache[cache_key] = (time.monotonic(), dict(result_dict))
+            if len(self._reply_cache) > 200:
+                self._reply_cache.clear()
+        return result_dict
 
     async def _extract_order_data(
         self, db: AsyncSession, conversation: Conversation, ai_text: str
@@ -713,10 +763,15 @@ Nếu thiếu trường nào thì để null. Chỉ trả về JSON, không gi�
                     f"Danh sách sản phẩm của shop:\n{product_ctx}\n\n"
                     f"Câu hỏi kèm theo của khách: {customer_question or '(Khách chỉ gửi ảnh, không kèm chữ)'}\n\n"
                     "Yêu cầu bắt buộc:\n"
-                    "1. Quan sát kỹ ảnh: nhận diện sản phẩm, màu sắc, mẫu mã và đọc mọi chữ/mã số/giá trong ảnh (OCR).\n"
-                    "2. Đối chiếu với danh sách sản phẩm của shop ở trên nếu khớp.\n"
-                    "3. Trả lời khách hàng HOÀN TOÀN BẰNG TIẾNG LÀO tự nhiên, lịch sự.\n"
-                    "4. Nếu ảnh bị mờ, tối, thiếu thông tin hoặc không chắc chắn sản phẩm nào: TUYỆT ĐỐI KHÔNG tự suy đoán, hãy lịch sự hỏi lại khách bằng tiếng Lào để khách gửi ảnh rõ hơn hoặc cho biết tên/mã sản phẩm."
+                    "1. ĐẶC BIỆT QUAN TRỌNG - Nếu ảnh là ảnh chụp màn hình số điện thoại (VD: kiểm tra số *123#, MSISDN, 020..., 030..., danh bạ, hoặc ảnh ghi số điện thoại khách gửi để đặt hàng, KHÔNG phải ảnh sản phẩm):\n"
+                    "   - Đọc chính xác số điện thoại trong ảnh.\n"
+                    "   - Trả lời NGẮN GỌN, lịch sự bằng tiếng Lào: gửi lại đúng số điện thoại vừa đọc được để xác nhận với khách và cảm ơn khách (VD: \"ຂອບໃຈຫຼາຍໆເດີ້ເຈົ້າ 🙏 ນ້ອງໄດ້ຮັບເບີໂທຂອງເຈົ້າແລ້ວ: [SỐ ĐIỆN THOẠI] ❤️\").\n"
+                    "   - TUYỆT ĐỐI KHÔNG hỏi lại tên/mã sản phẩm hay xin lại số điện thoại nữa.\n"
+                    "2. Nếu ảnh là ảnh sản phẩm / hóa đơn / ảnh khác:\n"
+                    "   - Quan sát kỹ ảnh: nhận diện sản phẩm, màu sắc, mẫu mã và đọc mọi chữ/mã số/giá trong ảnh (OCR).\n"
+                    "   - Đối chiếu với danh sách sản phẩm của shop ở trên nếu khớp.\n"
+                    "   - Trả lời khách hàng HOÀN TOÀN BẰNG TIẾNG LÀO tự nhiên, lịch sự.\n"
+                    "   - Nếu ảnh sản phẩm bị mờ, tối, thiếu thông tin hoặc không chắc chắn sản phẩm nào: TUYỆT ĐỐI KHÔNG tự suy đoán, hãy lịch sự hỏi lại khách bằng tiếng Lào để khách gửi ảnh rõ hơn hoặc cho biết tên/mã sản phẩm."
                 ),
             }
         ]
@@ -768,16 +823,62 @@ Nếu thiếu trường nào thì để null. Chỉ trả về JSON, không gi�
             return ""
 
         ext = "mp3"
+        mime_type = "audio/mpeg"
         if "ogg" in ctype or ".ogg" in audio_url.lower():
-            ext = "ogg"
+            ext, mime_type = "ogg", "audio/ogg"
         elif "wav" in ctype or ".wav" in audio_url.lower():
-            ext = "wav"
+            ext, mime_type = "wav", "audio/wav"
         elif "m4a" in ctype or ".m4a" in audio_url.lower():
-            ext = "m4a"
+            ext, mime_type = "m4a", "audio/mp4"
+        elif "aac" in ctype or ".aac" in audio_url.lower():
+            ext, mime_type = "aac", "audio/aac"
         elif "mp4" in ctype or ".mp4" in audio_url.lower():
-            ext = "mp4"
+            ext, mime_type = "mp4", "audio/mp4"
 
-        # 1. Thử OpenAI Whisper (/audio/transcriptions)
+        b64 = base64.b64encode(audio_bytes).decode("ascii")
+        stt_prompt = (
+            "Hãy nghe đoạn ghi âm tiếng Lào/Thái/Việt này và chép lại chính xác nội dung khách nói. "
+            "Nếu không nghe rõ hoặc chỉ có tạp âm, chỉ trả lời đúng chữ: UNCLEAR"
+        )
+
+        # 1. Nếu dùng Gemini API: gọi native generateContent hỗ trợ trực tiếp audio/mp4, ogg, m4a...
+        if "generativelanguage.googleapis.com" in (settings.OPENAI_BASE_URL or "").lower():
+            keys = settings.get_openai_api_keys()
+            total_keys = len(keys)
+            if total_keys:
+                start_k = self._active_key_index % total_keys
+                async with httpx.AsyncClient(timeout=30.0) as hc:
+                    for offset in range(total_keys):
+                        k_idx = (start_k + offset) % total_keys
+                        api_key = keys[k_idx]
+                        for model_name in self._get_models_to_try():
+                            try:
+                                r = await hc.post(
+                                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                                    params={"key": api_key},
+                                    json={
+                                        "contents": [{
+                                            "parts": [
+                                                {"text": stt_prompt},
+                                                {"inline_data": {"mime_type": mime_type, "data": b64}},
+                                            ]
+                                        }]
+                                    },
+                                )
+                                if r.status_code == 200:
+                                    data = r.json()
+                                    parts = (
+                                        ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")
+                                        or []
+                                    )
+                                    text = "".join(p.get("text", "") for p in parts).strip()
+                                    if text:
+                                        self._active_key_index = k_idx
+                                        return "" if "UNCLEAR" in text.upper() else text
+                            except Exception as e:
+                                logger.debug(f"Gemini native audio fallback ({model_name}): {e}")
+
+        # 2. Thử OpenAI Whisper (/audio/transcriptions)
         try:
             import io
             client = self._get_client()
@@ -793,24 +894,17 @@ Nếu thiếu trường nào thì để null. Chỉ trả về JSON, không gi�
         except Exception as e:
             logger.debug(f"Whisper transcription fallback: {e}")
 
-        # 2. Fallback: thử gửi audio base64 qua chat completions nếu gateway hỗ trợ Gemini audio
+        # 3. Fallback: gửi audio base64 qua chat completions (chỉ hợp lệ với wav/mp3 trên OpenAI-compat)
         try:
-            import base64
-            b64 = base64.b64encode(audio_bytes).decode("ascii")
+            compat_fmt = ext if ext in ("wav", "mp3") else "mp3"
             reply, _ = await self._chat_with_fallback(
                 messages=[{
                     "role": "user",
                     "content": [
-                        {
-                            "type": "text",
-                            "text": (
-                                "Hãy nghe đoạn ghi âm tiếng Lào/Thái/Việt này và chép lại chính xác nội dung khách nói. "
-                                "Nếu không nghe rõ hoặc chỉ có tạp âm, chỉ trả lời đúng chữ: UNCLEAR"
-                            ),
-                        },
+                        {"type": "text", "text": stt_prompt},
                         {
                             "type": "input_audio",
-                            "input_audio": {"data": b64, "format": ext},
+                            "input_audio": {"data": b64, "format": compat_fmt},
                         },
                     ],
                 }],

@@ -10,6 +10,7 @@ End-to-end tests & simulation for Silent Auto Update system:
 - Fleet status tracking & Telegram notification formatting
 - Live FastAPI /health check verification
 """
+import base64
 import functools
 import http.server
 import json
@@ -21,6 +22,8 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 
 from release import create_release
@@ -42,10 +45,39 @@ from updater_core import (
     verify_release_signature,
 )
 
-PRIV_KEY_PATH = Path(__file__).resolve().parents[2] / "license_keygen" / "private_key.pem"
+@pytest.fixture
+def test_signing_keypair(tmp_path, monkeypatch):
+    """
+    Generate an isolated ephemeral Ed25519 keypair per test run.
+    Never depends on or uses the production license_keygen/private_key.pem.
+    """
+    import integrity
+    import updater
+    import updater_core
+
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    pub_raw = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    pub_b64 = base64.b64encode(pub_raw).decode("ascii")
+
+    key_file = tmp_path / "ephemeral_test_private_key.pem"
+    key_file.write_bytes(priv_pem)
+
+    monkeypatch.delenv("RELEASE_PRIVATE_KEY_PEM", raising=False)
+    monkeypatch.setattr(updater_core, "DEFAULT_PUBLIC_KEY_B64", pub_b64)
+    monkeypatch.setattr(updater, "DEFAULT_PUBLIC_KEY_B64", pub_b64)
+    monkeypatch.setattr(integrity, "_PINNED_PUBLIC_KEY_B64", pub_b64)
+    return key_file, pub_b64
 
 
-def _make_mock_client_workspace(root: Path, version: str = "1.0.0") -> Path:
+def _make_mock_client_workspace(root: Path, version: str = "1.0.0", public_key_b64: str = "") -> Path:
     """Create a realistic isolated client directory with secrets, DB, data, and app files."""
     app_dir = root / "app"
     app_dir.mkdir(parents=True, exist_ok=True)
@@ -76,7 +108,7 @@ def _make_mock_client_workspace(root: Path, version: str = "1.0.0") -> Path:
         "health_endpoint": "/health",
         "auto_restart": False,
         "require_signature": True,
-        "public_key_b64": "PEtySk9WG22QeFbQ7qzKVwPwICy7SANdi/BkOG5OUX4=",
+        "public_key_b64": public_key_b64 or "TEST_EPHEMERAL_KEY",
         "telegram_notify": False,
         "max_backups": 5,
     }
@@ -118,10 +150,11 @@ def test_protected_paths_rules():
     assert not is_protected_relpath("requirements.txt")
 
 
-def test_release_package_and_http_auto_update_simulation(tmp_path):
+def test_release_package_and_http_auto_update_simulation(tmp_path, test_signing_keypair):
     """Simulate full v1.0.1 release -> HTTP server -> client auto-detect, verify, install & preserve data."""
+    priv_key_path, pub_b64 = test_signing_keypair
     master_dir = _make_mock_release_source(tmp_path / "master", version="1.0.1")
-    client_dir = _make_mock_client_workspace(tmp_path / "client", version="1.0.0")
+    client_dir = _make_mock_client_workspace(tmp_path / "client", version="1.0.0", public_key_b64=pub_b64)
 
     # Serve master_dir over local HTTP server to simulate GitHub raw + Release download
     handler = functools.partial(_QuietHandler, directory=str(master_dir))
@@ -134,7 +167,7 @@ def test_release_package_and_http_auto_update_simulation(tmp_path):
                 version="1.0.1",
                 changelog="Simulate v1.0.1 release",
                 base_dir=master_dir,
-                key_path=PRIV_KEY_PATH,
+                key_path=priv_key_path,
                 skip_tests=True,
                 publish=False,
                 notify=False,
@@ -192,13 +225,14 @@ def test_release_package_and_http_auto_update_simulation(tmp_path):
             httpd.shutdown()
 
 
-def test_reject_tampered_sha256_and_invalid_signature(tmp_path):
+def test_reject_tampered_sha256_and_invalid_signature(tmp_path, test_signing_keypair):
+    priv_key_path, pub_b64 = test_signing_keypair
     master_dir = _make_mock_release_source(tmp_path / "master", version="1.0.1")
-    client_dir = _make_mock_client_workspace(tmp_path / "client", version="1.0.0")
+    client_dir = _make_mock_client_workspace(tmp_path / "client", version="1.0.0", public_key_b64=pub_b64)
     manifest = create_release(
         version="1.0.1",
         base_dir=master_dir,
-        key_path=PRIV_KEY_PATH,
+        key_path=priv_key_path,
         skip_tests=True,
         publish=False,
         notify=False,
@@ -221,14 +255,15 @@ def test_reject_tampered_sha256_and_invalid_signature(tmp_path):
     assert get_local_version(client_dir) == "1.0.0"
 
 
-def test_auto_rollback_when_health_check_fails(tmp_path):
+def test_auto_rollback_when_health_check_fails(tmp_path, test_signing_keypair):
     """When health check fails after installing v1.0.1, updater must rollback to v1.0.0 and keep .env/DB."""
+    priv_key_path, pub_b64 = test_signing_keypair
     master_dir = _make_mock_release_source(tmp_path / "master", version="1.0.1")
-    client_dir = _make_mock_client_workspace(tmp_path / "client", version="1.0.0")
+    client_dir = _make_mock_client_workspace(tmp_path / "client", version="1.0.0", public_key_b64=pub_b64)
     manifest = create_release(
         version="1.0.1",
         base_dir=master_dir,
-        key_path=PRIV_KEY_PATH,
+        key_path=priv_key_path,
         skip_tests=True,
         publish=False,
         notify=False,
@@ -320,11 +355,12 @@ def test_live_api_health_endpoint():
         assert "version" in data
 
 
-def test_anti_tamper_integrity_check(tmp_path):
+def test_anti_tamper_integrity_check(tmp_path, test_signing_keypair):
     from integrity import compile_and_sign_dir, verify_integrity_manifest
 
+    priv_key_path, _ = test_signing_keypair
     pkg = _make_mock_release_source(tmp_path / "protected", version="1.0.0")
-    compile_and_sign_dir(pkg, PRIV_KEY_PATH)
+    compile_and_sign_dir(pkg, priv_key_path)
 
     # 1. Valid compiled & signed package passes
     ok, msg = verify_integrity_manifest(pkg)

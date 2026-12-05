@@ -2,6 +2,8 @@ name: Release Pancake AI Sale
 
 on:
   push:
+    branches:
+      - main
     tags:
       - 'v*.*.*'
   workflow_dispatch:
@@ -37,6 +39,7 @@ jobs:
           python -m pytest tests/test_auto_update.py -v --tb=short
 
       - name: Determine Version
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         id: ver
         shell: pwsh
         run: |
@@ -48,12 +51,19 @@ jobs:
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Package & Sign Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           RELEASE_PRIVATE_KEY_PEM: ${{ secrets.RELEASE_PRIVATE_KEY_PEM }}
+        shell: pwsh
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_PRIVATE_KEY_PEM)) {
+            Write-Error "RELEASE_PRIVATE_KEY_PEM secret is required for official releases. Refusing to sign with a test key."
+            exit 1
+          }
           python release.py --version "${{ steps.ver.outputs.version }}" --changelog "${{ github.event.inputs.changelog || github.ref_name }}" --owner "${{ github.repository_owner }}" --repo "${{ github.event.repository.name }}" --skip-tests --no-notify
 
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.ver.outputs.version }}

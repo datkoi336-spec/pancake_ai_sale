@@ -152,12 +152,13 @@ def verify_release_signature(
     version: str,
     sha256_hex: str,
     signature_b64: str,
-    public_key_b64: str = DEFAULT_PUBLIC_KEY_B64,
+    public_key_b64: Optional[str] = None,
 ) -> bool:
     if not signature_b64 or not sha256_hex or not version:
         return False
     try:
-        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(public_key_b64))
+        key_b64 = public_key_b64 or DEFAULT_PUBLIC_KEY_B64
+        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(key_b64))
         sig_bytes = _b64_urlsafe_decode(signature_b64.strip())
         message = f"{version.strip()}|{sha256_hex.strip().lower()}".encode("utf-8")
         pub.verify(sig_bytes, message)

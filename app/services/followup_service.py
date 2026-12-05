@@ -29,9 +29,15 @@ SETTING_ENABLED = "followup_enabled"
 SETTING_30M_ENABLED = "followup_30m_enabled"
 SETTING_2H_ENABLED = "followup_2h_enabled"
 SETTING_4H_ENABLED = "followup_4h_enabled"
+SETTING_30M_MINUTES = "followup_30m_minutes"
+SETTING_2H_MINUTES = "followup_2h_minutes"
+SETTING_4H_MINUTES = "followup_4h_minutes"
 SETTING_30M_MESSAGE = "followup_30m_message"
 SETTING_2H_MESSAGE = "followup_2h_message"
 SETTING_4H_MESSAGE = "followup_4h_message"
+SETTING_30M_PHOTO = "followup_30m_photo"
+SETTING_2H_PHOTO = "followup_2h_photo"
+SETTING_4H_PHOTO = "followup_4h_photo"
 SETTING_DISCOUNT_KIP = "followup_discount_kip"
 
 SETTING_SCHEDULE_ENABLED = "schedule_enabled"
@@ -117,9 +123,15 @@ class FollowupService:
             SETTING_30M_ENABLED,
             SETTING_2H_ENABLED,
             SETTING_4H_ENABLED,
+            SETTING_30M_MINUTES,
+            SETTING_2H_MINUTES,
+            SETTING_4H_MINUTES,
             SETTING_30M_MESSAGE,
             SETTING_2H_MESSAGE,
             SETTING_4H_MESSAGE,
+            SETTING_30M_PHOTO,
+            SETTING_2H_PHOTO,
+            SETTING_4H_PHOTO,
             SETTING_DISCOUNT_KIP,
             SETTING_SCHEDULE_ENABLED,
             SETTING_SCHEDULE_START,
@@ -136,10 +148,13 @@ class FollowupService:
                 return default
             return (kv[k] or "").strip().lower() == "true"
 
-        try:
-            discount_kip = max(0, int(kv.get(SETTING_DISCOUNT_KIP, DEFAULT_DISCOUNT_KIP)))
-        except (TypeError, ValueError):
-            discount_kip = DEFAULT_DISCOUNT_KIP
+        def _int(k: str, default: int, min_val: int = 1) -> int:
+            try:
+                return max(min_val, int(kv.get(k, default)))
+            except (TypeError, ValueError):
+                return default
+
+        discount_kip = _int(SETTING_DISCOUNT_KIP, DEFAULT_DISCOUNT_KIP, 0)
 
         try:
             days = json.loads(kv.get(SETTING_SCHEDULE_DAYS, "[0,1,2,3,4,5,6]"))
@@ -157,11 +172,17 @@ class FollowupService:
             "stage_30m_enabled": _bool(SETTING_30M_ENABLED, True),
             "stage_2h_enabled": _bool(SETTING_2H_ENABLED, True),
             "stage_4h_enabled": _bool(SETTING_4H_ENABLED, True),
+            "stage_30m_minutes": _int(SETTING_30M_MINUTES, 30, 1),
+            "stage_2h_minutes": _int(SETTING_2H_MINUTES, 120, 1),
+            "stage_4h_minutes": _int(SETTING_4H_MINUTES, 240, 1),
             "message_30m": kv.get(SETTING_30M_MESSAGE) or DEFAULT_30M_MESSAGE,
             "message_2h": kv.get(SETTING_2H_MESSAGE) or DEFAULT_2H_MESSAGE,
             "message_4h": kv.get(SETTING_4H_MESSAGE) or DEFAULT_4H_MESSAGE,
+            "photo_30m": (kv.get(SETTING_30M_PHOTO) or "").strip(),
+            "photo_2h": (kv.get(SETTING_2H_PHOTO) or "").strip(),
+            "photo_4h": (kv.get(SETTING_4H_PHOTO) or "").strip(),
             "discount_kip": discount_kip,
-            "schedule_enabled": _bool(SETTING_SCHEDULE_ENABLED, True),
+            "schedule_enabled": _bool(SETTING_SCHEDULE_ENABLED, False),
             "schedule_start": start_str,
             "schedule_end": end_str,
             "schedule_days": days,
@@ -180,11 +201,17 @@ class FollowupService:
             SETTING_30M_ENABLED: "true" if data.get("stage_30m_enabled", True) else "false",
             SETTING_2H_ENABLED: "true" if data.get("stage_2h_enabled", True) else "false",
             SETTING_4H_ENABLED: "true" if data.get("stage_4h_enabled", True) else "false",
+            SETTING_30M_MINUTES: str(max(1, int(data.get("stage_30m_minutes", 30) or 30))),
+            SETTING_2H_MINUTES: str(max(1, int(data.get("stage_2h_minutes", 120) or 120))),
+            SETTING_4H_MINUTES: str(max(1, int(data.get("stage_4h_minutes", 240) or 240))),
             SETTING_30M_MESSAGE: (data.get("message_30m") or "").strip() or DEFAULT_30M_MESSAGE,
             SETTING_2H_MESSAGE: (data.get("message_2h") or "").strip() or DEFAULT_2H_MESSAGE,
             SETTING_4H_MESSAGE: (data.get("message_4h") or "").strip() or DEFAULT_4H_MESSAGE,
+            SETTING_30M_PHOTO: (data.get("photo_30m") or "").strip(),
+            SETTING_2H_PHOTO: (data.get("photo_2h") or "").strip(),
+            SETTING_4H_PHOTO: (data.get("photo_4h") or "").strip(),
             SETTING_DISCOUNT_KIP: str(discount_kip),
-            SETTING_SCHEDULE_ENABLED: "true" if data.get("schedule_enabled", True) else "false",
+            SETTING_SCHEDULE_ENABLED: "true" if data.get("schedule_enabled", False) else "false",
             SETTING_SCHEDULE_START: f"{sh:02d}:{sm:02d}",
             SETTING_SCHEDULE_END: f"{eh:02d}:{em:02d}",
             SETTING_SCHEDULE_DAYS: json.dumps(days),
@@ -201,7 +228,7 @@ class FollowupService:
         return await self.get_settings(db)
 
     def is_within_schedule(self, now_utc: Optional[datetime], cfg: dict) -> tuple[bool, str]:
-        """Follow-up chạy liên tục 24/7 khi được bật (đã bỏ giới hạn khung giờ)."""
+        """Follow-up chạy liên tục 24/7 khi được bật."""
         return True, "Chạy 24/7"
 
     def render_stage_message(self, stage: str, cfg: dict, customer_name: str = "") -> str:
@@ -343,9 +370,31 @@ class FollowupService:
         except Exception:
             return False
 
-    async def _send_record(self, db: AsyncSession, conv: Conversation, rec: FollowupRecord, now_utc: datetime) -> bool:
+    @staticmethod
+    def _resolve_stage_photo(stage: str, cfg: Optional[dict]) -> Optional[list[str]]:
+        if not cfg:
+            return None
+        key_map = {"30m": "photo_30m", "2h": "photo_2h", "4h": "photo_4h"}
+        val = (cfg.get(key_map.get(stage, "")) or "").strip()
+        if not val:
+            return None
+        if val.lower().startswith(("http://", "https://")):
+            return [val]
+        import os
+        root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        abs_path = val if os.path.isabs(val) else os.path.join(root_dir, val)
+        return [abs_path] if os.path.exists(abs_path) else None
+
+    async def _send_record(
+        self, db: AsyncSession, conv: Conversation, rec: FollowupRecord, now_utc: datetime, cfg: Optional[dict] = None
+    ) -> bool:
         try:
-            await pancake_inbox.send_message(conv.pancake_conversation_id, rec.message_text)
+            if cfg is None:
+                cfg = await self.get_settings(db)
+            content_urls = self._resolve_stage_photo(rec.stage, cfg)
+            await pancake_inbox.send_message(
+                conv.pancake_conversation_id, rec.message_text, content_urls=content_urls
+            )
             db.add(Message(
                 conversation_id=conv.id,
                 sender=MessageSender.AI,
@@ -472,10 +521,15 @@ class FollowupService:
             elapsed = now_utc - last_cust
 
             # Chọn mốc cao nhất đã đạt thời gian nhưng chưa từng gửi/queue
+            stage_delays = {
+                "30m": timedelta(minutes=cfg.get("stage_30m_minutes", 30)),
+                "2h": timedelta(minutes=cfg.get("stage_2h_minutes", 120)),
+                "4h": timedelta(minutes=cfg.get("stage_4h_minutes", 240)),
+            }
             for stage in ("30m", "2h", "4h"):
                 if not stage_flags.get(stage, True) or stage in existing_stages:
                     continue
-                if elapsed < STAGE_DELAYS[stage]:
+                if elapsed < stage_delays[stage]:
                     continue
                 if stage == "30m" and has_contact:
                     continue

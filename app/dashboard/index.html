@@ -344,25 +344,52 @@
 
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin:12px 0">
       <div style="border:1px solid var(--border);border-radius:8px;padding:12px">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap">
           <input type="checkbox" id="fu-30m-enabled" style="width:16px;height:16px">
-          <label for="fu-30m-enabled" style="margin:0;font-weight:600">Mốc 1: Sau 30 phút (Xin thông tin)</label>
+          <label for="fu-30m-enabled" style="margin:0;font-weight:600">Mốc 1: Sau</label>
+          <input id="fu-30m-minutes" type="number" min="1" step="1" value="30" style="width:70px;padding:4px 6px">
+          <span style="font-size:13px;font-weight:600">phút (Xin thông tin)</span>
         </div>
-        <textarea id="fu-30m-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 30 phút..."></textarea>
+        <textarea id="fu-30m-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 1..."></textarea>
+        <div style="display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap">
+          <input type="hidden" id="fu-30m-photo">
+          <input type="file" id="fu-30m-photo-file" accept="image/*" style="display:none" onchange="uploadFollowupPhoto('30m', this)">
+          <button type="button" class="btn btn-outline" style="padding:4px 8px;font-size:12px" onclick="document.getElementById('fu-30m-photo-file').click()">🖼️ Thêm ảnh</button>
+          <span id="fu-30m-photo-label" style="font-size:12px;color:var(--text-muted)">Chưa có ảnh</span>
+          <button type="button" id="fu-30m-photo-clear" class="btn btn-outline" style="padding:2px 6px;font-size:11px;display:none" onclick="clearFollowupPhoto('30m')">✕</button>
+        </div>
       </div>
       <div style="border:1px solid var(--border);border-radius:8px;padding:12px">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap">
           <input type="checkbox" id="fu-2h-enabled" style="width:16px;height:16px">
-          <label for="fu-2h-enabled" style="margin:0;font-weight:600">Mốc 2: Sau 2 tiếng (Tạo niềm tin)</label>
+          <label for="fu-2h-enabled" style="margin:0;font-weight:600">Mốc 2: Sau</label>
+          <input id="fu-2h-minutes" type="number" min="1" step="1" value="120" style="width:70px;padding:4px 6px">
+          <span style="font-size:13px;font-weight:600">phút (Tạo niềm tin)</span>
         </div>
-        <textarea id="fu-2h-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 2 tiếng..."></textarea>
+        <textarea id="fu-2h-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 2..."></textarea>
+        <div style="display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap">
+          <input type="hidden" id="fu-2h-photo">
+          <input type="file" id="fu-2h-photo-file" accept="image/*" style="display:none" onchange="uploadFollowupPhoto('2h', this)">
+          <button type="button" class="btn btn-outline" style="padding:4px 8px;font-size:12px" onclick="document.getElementById('fu-2h-photo-file').click()">🖼️ Thêm ảnh</button>
+          <span id="fu-2h-photo-label" style="font-size:12px;color:var(--text-muted)">Chưa có ảnh</span>
+          <button type="button" id="fu-2h-photo-clear" class="btn btn-outline" style="padding:2px 6px;font-size:11px;display:none" onclick="clearFollowupPhoto('2h')">✕</button>
+        </div>
       </div>
       <div style="border:1px solid var(--border);border-radius:8px;padding:12px">
-        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+        <div style="display:flex;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap">
           <input type="checkbox" id="fu-4h-enabled" style="width:16px;height:16px">
-          <label for="fu-4h-enabled" style="margin:0;font-weight:600">Mốc 3: Sau 4 tiếng (Ưu đãi giảm giá)</label>
+          <label for="fu-4h-enabled" style="margin:0;font-weight:600">Mốc 3: Sau</label>
+          <input id="fu-4h-minutes" type="number" min="1" step="1" value="240" style="width:70px;padding:4px 6px">
+          <span style="font-size:13px;font-weight:600">phút (Ưu đãi giảm giá)</span>
         </div>
-        <textarea id="fu-4h-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 4 tiếng (dùng {discount})..."></textarea>
+        <textarea id="fu-4h-msg" rows="3" placeholder="Nội dung tiếng Lào mốc 3 (dùng {discount})..."></textarea>
+        <div style="display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap">
+          <input type="hidden" id="fu-4h-photo">
+          <input type="file" id="fu-4h-photo-file" accept="image/*" style="display:none" onchange="uploadFollowupPhoto('4h', this)">
+          <button type="button" class="btn btn-outline" style="padding:4px 8px;font-size:12px" onclick="document.getElementById('fu-4h-photo-file').click()">🖼️ Thêm ảnh</button>
+          <span id="fu-4h-photo-label" style="font-size:12px;color:var(--text-muted)">Chưa có ảnh</span>
+          <button type="button" id="fu-4h-photo-clear" class="btn btn-outline" style="padding:2px 6px;font-size:11px;display:none" onclick="clearFollowupPhoto('4h')">✕</button>
+        </div>
       </div>
     </div>
 
@@ -899,9 +926,15 @@ async function loadFollowupSettings() {
   document.getElementById('fu-30m-enabled').checked = !!data.stage_30m_enabled;
   document.getElementById('fu-2h-enabled').checked = !!data.stage_2h_enabled;
   document.getElementById('fu-4h-enabled').checked = !!data.stage_4h_enabled;
+  document.getElementById('fu-30m-minutes').value = data.stage_30m_minutes ?? 30;
+  document.getElementById('fu-2h-minutes').value = data.stage_2h_minutes ?? 120;
+  document.getElementById('fu-4h-minutes').value = data.stage_4h_minutes ?? 240;
   document.getElementById('fu-30m-msg').value = data.message_30m || '';
   document.getElementById('fu-2h-msg').value = data.message_2h || '';
   document.getElementById('fu-4h-msg').value = data.message_4h || '';
+  setFollowupPhotoUI('30m', data.photo_30m || '');
+  setFollowupPhotoUI('2h', data.photo_2h || '');
+  setFollowupPhotoUI('4h', data.photo_4h || '');
   document.getElementById('fu-discount-kip').value = data.discount_kip ?? 15000;
   document.getElementById('fu-sent-today').textContent = `Đã gửi hôm nay: ${data.sent_today || 0}`;
 
@@ -918,6 +951,49 @@ async function loadFollowupSettings() {
   }
 }
 
+function setFollowupPhotoUI(stage, path) {
+  const input = document.getElementById(`fu-${stage}-photo`);
+  const label = document.getElementById(`fu-${stage}-photo-label`);
+  const clearBtn = document.getElementById(`fu-${stage}-photo-clear`);
+  if (!input || !label || !clearBtn) return;
+  input.value = path || '';
+  if (path) {
+    const fname = path.split(/[\\/]/).pop();
+    label.textContent = `✅ ${fname}`;
+    label.style.color = 'var(--success)';
+    clearBtn.style.display = 'inline-block';
+  } else {
+    label.textContent = 'Chưa có ảnh';
+    label.style.color = 'var(--text-muted)';
+    clearBtn.style.display = 'none';
+  }
+}
+
+async function uploadFollowupPhoto(stage, fileInput) {
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return;
+  const label = document.getElementById(`fu-${stage}-photo-label`);
+  if (label) label.textContent = '⏳ Đang tải ảnh...';
+  const fd = new FormData();
+  fd.append('stage', stage);
+  fd.append('file', file);
+  const res = await apiFetch('/api/system/followup-upload-photo', {
+    method: 'POST',
+    body: fd,
+  });
+  fileInput.value = '';
+  if (res && res.photo_path) {
+    setFollowupPhotoUI(stage, res.photo_path);
+  } else if (label) {
+    label.textContent = '❌ Tải ảnh lỗi';
+    label.style.color = 'var(--danger)';
+  }
+}
+
+function clearFollowupPhoto(stage) {
+  setFollowupPhotoUI(stage, '');
+}
+
 async function saveFollowupSettings() {
   const statusEl = document.getElementById('fu-status');
   statusEl.textContent = '⏳ Đang lưu...';
@@ -926,9 +1002,15 @@ async function saveFollowupSettings() {
     stage_30m_enabled: document.getElementById('fu-30m-enabled').checked,
     stage_2h_enabled: document.getElementById('fu-2h-enabled').checked,
     stage_4h_enabled: document.getElementById('fu-4h-enabled').checked,
+    stage_30m_minutes: parseInt(document.getElementById('fu-30m-minutes').value || '30', 10),
+    stage_2h_minutes: parseInt(document.getElementById('fu-2h-minutes').value || '120', 10),
+    stage_4h_minutes: parseInt(document.getElementById('fu-4h-minutes').value || '240', 10),
     message_30m: document.getElementById('fu-30m-msg').value,
     message_2h: document.getElementById('fu-2h-msg').value,
     message_4h: document.getElementById('fu-4h-msg').value,
+    photo_30m: document.getElementById('fu-30m-photo').value || '',
+    photo_2h: document.getElementById('fu-2h-photo').value || '',
+    photo_4h: document.getElementById('fu-4h-photo').value || '',
     discount_kip: parseInt(document.getElementById('fu-discount-kip').value || '15000', 10),
   };
   const data = await apiFetch('/api/system/followup-settings', {

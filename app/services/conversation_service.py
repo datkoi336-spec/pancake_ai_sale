@@ -535,6 +535,10 @@ class ConversationService:
                     image_urls=customer_image_urls,
                     customer_question=message_text or "",
                 )
+                if not conv.customer_phone and ai_engine.has_real_phone(vision_reply):
+                    m_phone = re.search(ai_engine.REAL_PHONE_PATTERN, vision_reply)
+                    if m_phone:
+                        conv.customer_phone = m_phone.group(0).strip()
                 try:
                     await pancake_inbox.send_message(pancake_conversation_id, vision_reply)
                     await staff_control.record_ai_sent(pancake_conversation_id)
@@ -753,20 +757,30 @@ class ConversationService:
             text = (content or "").strip()
             if not text:
                 continue
-            # Bỏ qua card quảng cáo đính kèm, thông báo trả lời quảng cáo, và lời chào mẫu DMT53 của Pancake
+            # Bỏ qua card quảng cáo đính kèm, thông báo trả lời quảng cáo, và lời chào tự động của Page/Pancake
             if text.startswith("[Quảng cáo/Đính kèm]:"):
                 continue
-            if "đã trả lời một quảng cáo" in text.lower():
-                continue
-            if "dmt53" in text.lower() and len(text) < 120 and "\n" not in text:
-                continue
+            low = text.lower()
             if (
-                len(text) >= 120
-                or "\n" in text
-                or re.search(r'\d+[.,]000|ກີບ|\bkip\b', text, re.IGNORECASE)
+                "đã trả lời một quảng cáo" in low
+                or "replied to an ad" in low
+                or "ຕອບກັບໂຄສະນາ" in low
+            ):
+                continue
+            has_price_or_code = bool(
+                re.search(r'\d+[.,]000|ກີບ|\bkip\b', text, re.IGNORECASE)
                 or "HV0" in text.upper()
                 or (code_upper and code_upper in text.upper())
+            )
+            if not has_price_or_code and (
+                "dmt53" in low
+                or "ສະແດງຄວາມຍິນດີ" in low
+                or "ລູກຄ້າໂຊກດີ" in low
+                or "ຊ່ວຍຫຍັງ" in low
+                or "giúp gì" in low
             ):
+                continue
+            if len(text) >= 120 or "\n" in text or has_price_or_code:
                 return True
         return False
 

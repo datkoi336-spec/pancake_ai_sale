@@ -504,6 +504,49 @@ async def update_followup_settings(
     }
 
 
+@router.post("/system/followup-upload-photo")
+async def upload_followup_photo(
+    stage: str = Form(...),
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
+    _=Depends(verify_auth),
+):
+    """Upload ảnh đính kèm cho mốc Follow-up (30m / 2h / 4h)."""
+    import os
+    from app.models.system_log import AppSetting
+
+    clean_stage = stage.strip().lower()
+    if clean_stage not in ("30m", "2h", "4h"):
+        raise HTTPException(status_code=400, detail="Mốc không hợp lệ (chỉ hỗ trợ 30m, 2h, 4h)")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="File ảnh trống")
+
+    ext = os.path.splitext(file.filename or "image.jpg")[1].lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+        ext = ".jpg"
+
+    root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    data_dir = os.path.join(root_dir, "data")
+    os.makedirs(data_dir, exist_ok=True)
+    rel_path = os.path.join("data", f"followup_{clean_stage}{ext}")
+    abs_path = os.path.join(root_dir, rel_path)
+    with open(abs_path, "wb") as f:
+        f.write(content)
+
+    key = f"followup_{clean_stage}_photo"
+    norm_path = rel_path.replace("\\", "/")
+    existing = (await db.execute(select(AppSetting).where(AppSetting.key == key))).scalar_one_or_none()
+    if existing:
+        existing.value = norm_path
+    else:
+        db.add(AppSetting(key=key, value=norm_path))
+    await db.commit()
+
+    return {"status": "ok", "stage": clean_stage, "photo_path": norm_path}
+
+
 @router.post("/system/followup-run-now")
 async def run_followup_now(
     db: AsyncSession = Depends(get_db),
