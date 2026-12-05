@@ -1,9 +1,9 @@
 {
-  "version": "1.0.6",
-  "released_at": "2026-12-04T16:28:28.301414+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.6/pancake_ai_sale-v1.0.6.zip",
-  "sha256": "79610bb58ab9dcb61e1f5a68ad7f22498f3fd041c92dc0e57ac8350ba787e7d1",
-  "signature": "gjQxwzz61JT5gNOWTJp4lTuucebNMdKB8hFcUmnlXqbI_wMCXG2aP_Te7leNwq5BNtplh93GBrPdQ5gJqQCoCQ",
-  "changelog": "Sua loi doc anh (import httpx) va ho tro giai ma audio MP4 qua Gemini native",
+  "version": "1.0.7",
+  "released_at": "2026-12-05T03:15:00.269057+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.0.7/pancake_ai_sale-v1.0.7.zip",
+  "sha256": "94752ad5cd74e2a7f4f4cc31d33c86a098917d2ec0fc5a9a8d41de34af210b6e",
+  "signature": "MMZ3YwHapqfGHmXZBLUclX5kmG_4bYayAzQCLLBFdba3Po2w0tQxXnjwTcUZSHZ17Kz6PCXNSpfARX65tXVUCQ",
+  "changelog": "Xac nhan va cam on khi khach gui anh SDT, tuy chinh khung phut Follow-up (30p/2h/4h)",
   "min_updater_version": "1.0.0"
 }

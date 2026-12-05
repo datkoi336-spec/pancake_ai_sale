@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     # ── App ──────────────────────────────────────────────────────────────
     APP_NAME: str = "Pancake AI Sale"
-    APP_VERSION: str = "1.0.6"
+    APP_VERSION: str = "1.0.7"
     DEBUG: bool = False
 
     @field_validator("DEBUG", mode="before")
