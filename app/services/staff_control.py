@@ -19,6 +19,8 @@ settings = get_settings()
 _conversation_locks: dict[str, asyncio.Lock] = {}
 # Thời điểm AI gửi tin gần nhất (rate limiting)
 _ai_last_sent: dict[str, datetime] = {}
+# Nội dung AI vừa gửi để phân biệt echo từ Pancake với tin nhắn thật của nhân viên
+_ai_recent_texts: dict[str, list[tuple[str, datetime]]] = {}
 
 
 def get_conversation_lock(conversation_id: str) -> asyncio.Lock:
@@ -234,9 +236,44 @@ class StaffControlService:
         await db.commit()
         logger.info(f"📣 Escalate conversation {conversation_id}: {reason}")
 
-    async def record_ai_sent(self, conversation_id: str):
-        """Ghi nhận AI vừa gửi tin (rate limiting)"""
-        _ai_last_sent[conversation_id] = datetime.utcnow()
+    async def record_ai_sent(
+        self,
+        conversation_id: str,
+        sent_texts: Optional[list[str]] = None,
+        has_photos: bool = False,
+    ):
+        """Ghi nhận AI vừa gửi tin (rate limiting + chống nhận nhầm echo từ Pancake)"""
+        now = datetime.utcnow()
+        _ai_last_sent[conversation_id] = now
+        entries = [
+            (t, ts) for t, ts in _ai_recent_texts.get(conversation_id, [])
+            if (now - ts).total_seconds() < 180
+        ]
+        for txt in (sent_texts or []):
+            norm = " ".join((txt or "").split()).strip().lower()[:120]
+            if norm:
+                entries.append((norm, now))
+        if has_photos:
+            entries.append(("__ai_photo__", now))
+        _ai_recent_texts[conversation_id] = entries
+
+    def is_ai_echo(self, conversation_id: str, message_text: str) -> bool:
+        """Kiểm tra tin nhắn STAFF đồng bộ về từ Pancake có phải do chính AI vừa gửi không."""
+        entries = _ai_recent_texts.get(conversation_id) or []
+        if not entries:
+            return False
+        now = datetime.utcnow()
+        norm = " ".join((message_text or "").split()).strip().lower()[:120]
+        if not norm:
+            return False
+        for saved_norm, ts in entries:
+            if (now - ts).total_seconds() > 180:
+                continue
+            if saved_norm == "__ai_photo__" and "[hình ảnh]" in norm:
+                return True
+            if saved_norm != "__ai_photo__" and (norm == saved_norm or saved_norm in norm or norm in saved_norm):
+                return True
+        return False
 
     async def _deactivate_staff(
         self,

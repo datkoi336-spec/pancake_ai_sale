@@ -103,7 +103,13 @@ async def list_conversations(
             "status": c.status,
             "ai_enabled": c.ai_enabled,
             "detected_language": c.detected_language,
+            "first_customer_message_at": c.first_customer_message_at,
             "last_customer_message_at": c.last_customer_message_at,
+            "is_new_customer": bool(
+                c.first_customer_message_at
+                and c.last_customer_message_at
+                and c.first_customer_message_at == c.last_customer_message_at
+            ),
             "order_notified": c.order_notified,
             "created_at": c.created_at,
         }

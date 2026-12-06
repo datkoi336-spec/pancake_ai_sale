@@ -29,7 +29,21 @@ if "%PY_EXE%"=="" (
 )
 
 echo [INFO] Dang kiem tra phien ban moi tren GitHub...
-"%PY_EXE%" updater.py --once
+if exist "updater.py" (
+    "%PY_EXE%" updater.py --once
+) else if exist "updater.pyc" (
+    "%PY_EXE%" updater.pyc --once
+) else (
+    echo [LOI] Khong tim thay updater.py hoac updater.pyc!
+    pause
+    exit /b 1
+)
+if errorlevel 1 (
+    echo.
+    echo [LOI] Cap nhat that bai! Vui long kiem tra log trong thu muc logs\
+    pause
+    exit /b 1
+)
 echo.
 echo [XONG] Da kiem tra/cap nhat hoan tat.
 pause

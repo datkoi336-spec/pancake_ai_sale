@@ -49,6 +49,7 @@ class Conversation(Base):
         Enum(ConversationStatus), default=ConversationStatus.AI_ACTIVE
     )
     ai_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    first_customer_message_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     last_customer_message_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     last_staff_message_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     last_ai_message_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)

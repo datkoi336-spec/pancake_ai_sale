@@ -1,9 +1,9 @@
 {
   "version": "1.1.0",
-  "released_at": "2026-12-05T16:36:17.129742+00:00",
+  "released_at": "2026-12-06T01:57:15.774182+00:00",
   "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.0/pancake_ai_sale-v1.1.0.zip",
-  "sha256": "c7938f1bbcbcaaf90edb45a1ed3cd41b8f3882be1497ba6fe49568ed9d51cdde",
-  "signature": "BHayAFb46dZ3PA-Vt6bruchVbXCQWSYCY7uBODdz40VR7tSzXyLcPGclX9b8ZMK2I-WLbXR9X4oRapcg4F0aDA",
-  "changelog": "Nhan dien khach moi theo timestamp tin nhan dau tien cua khach, bo qua tin chao Page, toi uu token AI & anh Follow-up",
+  "sha256": "f4c63f1efa44670b7f4072500cdf287f72026d8c654f80c4965cea527d2a4723",
+  "signature": "lLPmCI8IWeLF4kIVrRIynZWMe1ZIRiB1v4Ax6fNo74w8LGfzpIkKura9JljZ-nAZYDALVV8ukNUchW7J7p-CCw",
+  "changelog": "Chong nhan nham echo AI la nhan vien, sua update_now.bat chay updater.pyc, nhan dien khach moi",
   "min_updater_version": "1.0.0"
 }

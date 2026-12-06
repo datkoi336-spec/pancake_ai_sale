@@ -88,6 +88,8 @@ async def init_db():
             conv_cols = {row[1] for row in conv_res.fetchall()}
             if "last_followup_at" not in conv_cols:
                 await conn.execute(text("ALTER TABLE conversations ADD COLUMN last_followup_at DATETIME"))
+            if "first_customer_message_at" not in conv_cols:
+                await conn.execute(text("ALTER TABLE conversations ADD COLUMN first_customer_message_at DATETIME"))
     logger.info("✅ Database initialized")
 
 

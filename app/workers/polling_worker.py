@@ -175,6 +175,8 @@ class PollingWorker:
         from app.services.ai_engine import AIEngine
         from app.services.staff_control import staff_control
 
+        from datetime import timedelta
+        recent_cutoff = self._started_at - timedelta(minutes=10)
         stmt = select(Conversation).where(
             Conversation.ai_enabled == True,
             Conversation.status.in_([
@@ -183,7 +185,7 @@ class PollingWorker:
                 ConversationStatus.ESCALATED,
             ]),
             Conversation.last_customer_message_at.is_not(None),
-            Conversation.last_customer_message_at >= self._started_at,
+            Conversation.last_customer_message_at >= recent_cutoff,
         )
         convs = (await db.execute(stmt)).scalars().all()
         targets: list[tuple[int, int]] = []
@@ -204,7 +206,7 @@ class PollingWorker:
                     Message.conversation_id == conv.id,
                     Message.sender == MessageSender.CUSTOMER,
                     Message.processed == False,
-                    Message.created_at >= self._started_at,
+                    Message.created_at >= recent_cutoff,
                 )
                 .order_by(Message.created_at.desc())
                 .limit(1)

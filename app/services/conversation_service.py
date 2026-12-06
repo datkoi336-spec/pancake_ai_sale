@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -79,25 +79,92 @@ class ConversationService:
                 logger.debug(f"Tin nhắn {pancake_message_id} đã tồn tại, bỏ qua")
                 return existing
 
+        msg_time = self._extract_message_timestamp(raw_payload)
         msg = Message(
             conversation_id=conversation.id,
             pancake_message_id=pancake_message_id,
             sender=sender,
             content=content,
             raw_payload=json.dumps(raw_payload) if raw_payload else None,
+            created_at=msg_time,
         )
         db.add(msg)
 
-        # Cập nhật timestamp conversation
-        now = datetime.utcnow()
+        # Cập nhật mốc thời gian chính xác theo người gửi (KHÔNG lấy tin nhân viên/bot làm mốc khách mới)
         if sender == MessageSender.CUSTOMER:
-            conversation.last_customer_message_at = now
+            if conversation.first_customer_message_at is None or msg_time < conversation.first_customer_message_at:
+                conversation.first_customer_message_at = msg_time
+            if conversation.last_customer_message_at is None or msg_time > conversation.last_customer_message_at:
+                conversation.last_customer_message_at = msg_time
         elif sender == MessageSender.STAFF:
-            conversation.last_staff_message_at = now
+            if conversation.last_staff_message_at is None or msg_time > conversation.last_staff_message_at:
+                conversation.last_staff_message_at = msg_time
         elif sender == MessageSender.AI:
-            conversation.last_ai_message_at = now
+            if conversation.last_ai_message_at is None or msg_time > conversation.last_ai_message_at:
+                conversation.last_ai_message_at = msg_time
 
         return msg
+
+    @staticmethod
+    def _extract_message_timestamp(raw_payload: Optional[dict | str]) -> datetime:
+        """Đọc chính xác thời gian gửi tin (ngày, giờ, phút, giây) từ payload Pancake về UTC naive."""
+        data = raw_payload
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except Exception:
+                data = None
+        if not isinstance(data, dict):
+            return datetime.utcnow()
+
+        msg_obj = data.get("message") if isinstance(data.get("message"), dict) else data
+        for key in ("inserted_at", "created_at", "timestamp", "time"):
+            val = msg_obj.get(key) or data.get(key)
+            if val is None or val == "":
+                continue
+            if isinstance(val, (int, float)):
+                ts = float(val) / 1000.0 if val > 1e12 else float(val)
+                return datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None)
+            if isinstance(val, str):
+                s = val.strip()
+                try:
+                    if s.endswith("Z"):
+                        s = s[:-1] + "+00:00"
+                    dt = datetime.fromisoformat(s)
+                    if dt.tzinfo is not None:
+                        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+                    return dt
+                except Exception:
+                    continue
+        return datetime.utcnow()
+
+    async def classify_customer_message(
+        self,
+        db: AsyncSession,
+        conversation: Conversation,
+        current_msg_id: Optional[int] = None,
+    ) -> tuple[bool, Optional[datetime]]:
+        """
+        Xác định KHÁCH MỚI hay KHÁCH CŨ nhắn lại dựa trên lịch sử tin nhắn của KHÁCH HÀNG:
+        - Chỉ là KHÁCH MỚI khi chưa có bất kỳ tin nhắn CUSTOMER nào trước đó.
+        - Không dùng tin nhắn STAFF/AI/SYSTEM để tính khách mới.
+        - Trả về (is_new_customer, first_customer_message_at).
+        """
+        stmt = select(Message.id, Message.created_at).where(
+            Message.conversation_id == conversation.id,
+            Message.sender == MessageSender.CUSTOMER,
+        )
+        if current_msg_id is not None:
+            stmt = stmt.where(Message.id != current_msg_id)
+        stmt = stmt.order_by(Message.created_at.asc()).limit(1)
+
+        prior = (await db.execute(stmt)).first()
+        if prior is not None:
+            if conversation.first_customer_message_at is None or prior[1] < conversation.first_customer_message_at:
+                conversation.first_customer_message_at = prior[1]
+            return False, conversation.first_customer_message_at
+
+        return True, conversation.first_customer_message_at
 
     async def process_incoming_message(
         self,
@@ -142,8 +209,11 @@ class ConversationService:
             msg.processed = False
             await db.commit()
 
-            # 4. Nếu là tin nhân viên → lock AI
+            # 4. Nếu là tin nhân viên → kiểm tra xem có phải echo của chính AI vừa gửi không
             if sender_type == "staff":
+                if staff_control.is_ai_echo(pancake_conversation_id, message_text):
+                    logger.debug(f"🤖 Bỏ qua echo tin AI vừa gửi trong {pancake_conversation_id}")
+                    return
                 await staff_control.record_staff_message(
                     db, pancake_conversation_id, sender_name or "Nhân viên"
                 )
@@ -153,6 +223,14 @@ class ConversationService:
             # 5. Nếu không phải khách → bỏ qua
             if sender_type != "customer":
                 return
+
+            is_new_customer, first_cust_at = await self.classify_customer_message(
+                db, conv, current_msg_id=msg.id
+            )
+            if is_new_customer:
+                logger.info(f"🆕 KHÁCH MỚI {pancake_conversation_id} (tin đầu: {first_cust_at})")
+            else:
+                logger.info(f"🔄 Khách cũ nhắn lại {pancake_conversation_id} (tin đầu: {first_cust_at})")
 
             # 6. Kiểm tra AI có được phép gửi không
             can_send, reason = await staff_control.can_ai_send(db, pancake_conversation_id)
@@ -612,18 +690,23 @@ class ConversationService:
 
                     cust_name = conv.customer_name or ""
                     sent_texts = []
+                    sent_has_photos = False
                     for step in steps:
                         s_text = (step.get("text") or "").replace("#{FULL_NAME}", cust_name).strip()
                         s_photos = step.get("photos") or []
                         if not s_text and not s_photos:
                             continue
+                        if s_photos:
+                            sent_has_photos = True
                         await pancake_inbox.send_message(
                             pancake_conversation_id, s_text, content_urls=s_photos or None
                         )
                         if s_text:
                             sent_texts.append(s_text)
 
-                    await staff_control.record_ai_sent(pancake_conversation_id)
+                    await staff_control.record_ai_sent(
+                        pancake_conversation_id, sent_texts=sent_texts, has_photos=sent_has_photos
+                    )
                     await self.save_message(
                         db, conv, MessageSender.AI, "\n\n".join(sent_texts) or "[Đã gửi ảnh sản phẩm]"
                     )

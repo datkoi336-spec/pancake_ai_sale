@@ -713,3 +713,109 @@ async def test_ad_code_sends_template_and_photo_despite_page_congrats_greeting(d
         mock_send.assert_awaited_once()
         assert "CM254" in mock_send.await_args.args[1]
         assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/cm254.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_new_vs_returning_customer_timestamp_classification(db_session):
+    from app.services.conversation_service import ConversationService
+
+    cs = ConversationService()
+    conv = await cs.get_or_create_conversation(
+        db_session,
+        pancake_conversation_id="p_new_cust_1",
+        page_id="p_1",
+        customer_name="Khach Moi",
+    )
+    await db_session.commit()
+
+    # 1. Staff/bot ad card & welcome greeting arrive BEFORE customer's first message -> must NOT set customer milestone
+    await cs.save_message(
+        db_session, conv, MessageSender.STAFF, "Chao mung ban!",
+        pancake_message_id="m_staff_1",
+        raw_payload={"inserted_at": "2026-12-05T14:00:00+07:00"},
+    )
+    await db_session.commit()
+    assert conv.first_customer_message_at is None
+    assert conv.last_customer_message_at is None
+
+    # 2. First customer message arrives at 14:15:30 UTC+7 (= 07:15:30 UTC) -> KHÁCH MỚI with exact timestamp
+    m1 = await cs.save_message(
+        db_session, conv, MessageSender.CUSTOMER, "Xin chao shop",
+        pancake_message_id="m_cust_1",
+        raw_payload={"inserted_at": "2026-12-05T14:15:30+07:00"},
+    )
+    await db_session.commit()
+    await db_session.refresh(m1)
+    is_new_1, first_at_1 = await cs.classify_customer_message(db_session, conv, current_msg_id=m1.id)
+    assert is_new_1 is True
+    assert first_at_1 == datetime(2026, 12, 5, 7, 15, 30)
+    assert conv.first_customer_message_at == datetime(2026, 12, 5, 7, 15, 30)
+
+    # 3. Returning customer sends a second message at 15:20:00 UTC+7 (= 08:20:00 UTC) -> KHÁCH CŨ nhắn lại
+    m2 = await cs.save_message(
+        db_session, conv, MessageSender.CUSTOMER, "Gia bao nhieu?",
+        pancake_message_id="m_cust_2",
+        raw_payload={"inserted_at": "2026-12-05T15:20:00+07:00"},
+    )
+    await db_session.commit()
+    await db_session.refresh(m2)
+    is_new_2, first_at_2 = await cs.classify_customer_message(db_session, conv, current_msg_id=m2.id)
+    assert is_new_2 is False
+    assert first_at_2 == datetime(2026, 12, 5, 7, 15, 30)
+    assert conv.last_customer_message_at == datetime(2026, 12, 5, 8, 20, 0)
+
+
+@pytest.mark.asyncio
+async def test_ai_echo_does_not_lock_staff_control(db_session):
+    from app.services.conversation_service import ConversationService
+    from app.services.staff_control import staff_control
+
+    cs = ConversationService()
+    conv = await cs.get_or_create_conversation(
+        db_session,
+        pancake_conversation_id="p_echo_1",
+        page_id="p_1",
+        customer_name="Echo Test",
+    )
+    await db_session.commit()
+
+    await staff_control.record_ai_sent(
+        "p_echo_1",
+        sent_texts=["K70 ລາຄາ 99,000 ກີບ"],
+        has_photos=True,
+    )
+    # Pancake echoes back the text and photo as sender_type='staff' -> must NOT lock AI!
+    await cs.process_incoming_message(
+        db=db_session,
+        pancake_conversation_id="p_echo_1",
+        page_id="p_1",
+        message_text="K70 ລາຄາ 99,000 ກີບ",
+        sender_type="staff",
+        sender_name="Royal Home",
+        pancake_message_id="m_echo_txt",
+    )
+    await cs.process_incoming_message(
+        db=db_session,
+        pancake_conversation_id="p_echo_1",
+        page_id="p_1",
+        message_text="[Quảng cáo/Đính kèm]: [Hình ảnh]",
+        sender_type="staff",
+        sender_name="Royal Home",
+        pancake_message_id="m_echo_img",
+    )
+    can_send, _ = await staff_control.can_ai_send(db_session, "p_echo_1")
+    assert can_send is True
+
+    # Real staff message (not sent by AI) MUST lock AI
+    await cs.process_incoming_message(
+        db=db_session,
+        pancake_conversation_id="p_echo_1",
+        page_id="p_1",
+        message_text="Nhân viên đang tư vấn cho anh nhé",
+        sender_type="staff",
+        sender_name="Sale 1",
+        pancake_message_id="m_real_staff",
+    )
+    can_send_after, reason = await staff_control.can_ai_send(db_session, "p_echo_1")
+    assert can_send_after is False
+    assert "Nhân viên đang hoạt động" in reason
