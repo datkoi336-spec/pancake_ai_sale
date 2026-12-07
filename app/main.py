@@ -176,10 +176,11 @@ async def dashboard():
 # ── Health check ──────────────────────────────────────────────────────────────
 @app.get("/health")
 async def health_check():
+    from updater_core import BASE_DIR, get_local_version
     missing = settings.get_missing_configs()
     return {
         "status": "ok",
-        "version": settings.APP_VERSION,
+        "version": get_local_version(BASE_DIR) or settings.APP_VERSION,
         "configured": len(missing) == 0,
         "missing_configs": missing,
         "ai_enabled_global": settings.AI_ENABLED_GLOBAL,

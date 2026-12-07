@@ -1,18 +1,22 @@
 """
 API Routes: Dashboard REST API
 """
+import csv
+import io
 import logging
 import os
 import re
+from datetime import datetime, timedelta
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File, Form
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, or_
 import secrets
 from app.database import get_db
 from app.config import get_settings
-from app.models.conversation import Conversation, ConversationStatus
+from app.models.conversation import Conversation, ConversationStatus, Message
 from app.models.product import Product
 from app.models.order import Order
 from app.models.system_log import SystemLog, AppSetting
@@ -83,14 +87,24 @@ async def get_stats(db: AsyncSession = Depends(get_db), _=Depends(verify_auth)):
 @router.get("/conversations")
 async def list_conversations(
     page: int = Query(1, ge=1),
-    limit: int = Query(20, ge=1, le=100),
+    limit: int = Query(50, ge=1, le=200),
     status: Optional[str] = None,
+    search: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
     stmt = select(Conversation).order_by(desc(Conversation.updated_at))
     if status:
         stmt = stmt.where(Conversation.status == status)
+    if search and search.strip():
+        kw = f"%{search.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Conversation.customer_name.ilike(kw),
+                Conversation.customer_phone.ilike(kw),
+                Conversation.pancake_conversation_id.ilike(kw),
+            )
+        )
     stmt = stmt.offset((page - 1) * limit).limit(limit)
     result = await db.execute(stmt)
     convs = result.scalars().all()
@@ -115,6 +129,51 @@ async def list_conversations(
         }
         for c in convs
     ]
+
+
+@router.get("/conversations/{conversation_id}/messages")
+async def get_conversation_messages(
+    conversation_id: str,
+    limit: int = Query(60, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+    _=Depends(verify_auth),
+):
+    """Lấy lịch sử tin nhắn của một hội thoại để xem trực tiếp trên Dashboard"""
+    conv = (
+        await db.execute(
+            select(Conversation).where(Conversation.pancake_conversation_id == conversation_id)
+        )
+    ).scalar_one_or_none()
+    if not conv:
+        raise HTTPException(404, "Không tìm thấy hội thoại")
+
+    msg_stmt = (
+        select(Message)
+        .where(Message.conversation_id == conv.id)
+        .order_by(desc(Message.created_at), desc(Message.id))
+        .limit(limit)
+    )
+    msgs = list(reversed((await db.execute(msg_stmt)).scalars().all()))
+    return {
+        "conversation": {
+            "pancake_conversation_id": conv.pancake_conversation_id,
+            "customer_name": conv.customer_name,
+            "customer_phone": conv.customer_phone,
+            "status": conv.status,
+            "ai_enabled": conv.ai_enabled,
+            "detected_language": conv.detected_language,
+        },
+        "messages": [
+            {
+                "id": m.id,
+                "sender": m.sender.value if hasattr(m.sender, "value") else str(m.sender),
+                "content": m.content,
+                "processed": m.processed,
+                "created_at": m.created_at,
+            }
+            for m in msgs
+        ],
+    }
 
 
 @router.post("/conversations/{conversation_id}/toggle-ai")
@@ -273,10 +332,14 @@ async def sync_products_from_pancake(
 async def list_orders(
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
+    today_only: bool = Query(True),
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
-    stmt = select(Order).order_by(desc(Order.created_at)).offset((page - 1) * limit).limit(limit)
+    stmt = select(Order)
+    if today_only:
+        stmt = stmt.where(Order.created_at >= conversation_service.get_today_start_utc())
+    stmt = stmt.order_by(desc(Order.created_at)).offset((page - 1) * limit).limit(limit)
     result = await db.execute(stmt)
     orders = result.scalars().all()
     return [
@@ -294,6 +357,48 @@ async def list_orders(
         }
         for o in orders
     ]
+
+
+@router.get("/orders/export-csv")
+async def export_orders_csv(
+    today_only: bool = Query(True),
+    db: AsyncSession = Depends(get_db),
+    _=Depends(verify_auth),
+):
+    """Xuất danh sách đơn hàng ra file CSV (UTF-8 BOM mở chuẩn bằng Excel)"""
+    stmt = select(Order)
+    if today_only:
+        stmt = stmt.where(Order.created_at >= conversation_service.get_today_start_utc())
+    stmt = stmt.order_by(desc(Order.created_at))
+    orders = (await db.execute(stmt)).scalars().all()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["ID", "Khách hàng", "SĐT", "Địa chỉ", "Tổng tiền", "Phí ship", "Trạng thái", "Telegram", "Thời gian (UTC+7)"])
+    for o in orders:
+        ts_str = ""
+        if o.created_at:
+            ts_str = (o.created_at + timedelta(hours=7)).strftime("%Y-%m-%d %H:%M:%S")
+        writer.writerow([
+            o.id,
+            o.customer_name or "",
+            o.customer_phone or "",
+            o.customer_address or "",
+            o.total_amount or 0,
+            o.shipping_fee or 0,
+            o.status.value if hasattr(o.status, "value") else str(o.status),
+            "Đã gửi" if o.telegram_notified else "Chưa",
+            ts_str,
+        ])
+
+    today_label = (datetime.utcnow() + timedelta(hours=7)).strftime("%Y-%m-%d")
+    filename = f"don-hang-{today_label}.csv" if today_only else f"don-hang-tat-ca-{today_label}.csv"
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return StreamingResponse(
+        iter([csv_bytes]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 def _update_env_values(updates: dict[str, str]) -> None:
@@ -353,8 +458,58 @@ async def get_system_config(_=Depends(verify_auth)):
         "pancake_page_id_2": "" if pid2.startswith("your_") else pid2,
         "pancake_page_access_token_3": "" if tok3.startswith("your_") else tok3,
         "pancake_page_id_3": "" if pid3.startswith("your_") else pid3,
+        "openai_base_url": settings.OPENAI_BASE_URL or "",
+        "openai_model": settings.OPENAI_MODEL or "",
+        "has_openai_key": bool(settings.get_openai_api_keys()),
+        "openai_keys_count": len(settings.get_openai_api_keys()),
+        "telegram_staff_chat_id": settings.TELEGRAM_STAFF_CHAT_ID or "",
+        "has_telegram_token": bool(settings.TELEGRAM_BOT_TOKEN and not settings.TELEGRAM_BOT_TOKEN.startswith("your_")),
         "needs_setup": needs_setup,
         "machine_id": get_machine_id(),
+    }
+
+
+@router.post("/system/ai-telegram-config")
+async def save_ai_telegram_config(data: dict, _=Depends(verify_auth)):
+    """Cập nhật cấu hình Gemini/OpenAI API Key & Telegram trực tiếp từ Dashboard vào .env."""
+    updates: dict[str, str] = {}
+
+    if "openai_api_key" in data and (data.get("openai_api_key") or "").strip():
+        updates["OPENAI_API_KEY"] = data["openai_api_key"].strip()
+    if "openai_api_keys" in data and data.get("openai_api_keys") is not None:
+        raw_keys = str(data.get("openai_api_keys") or "").strip()
+        if raw_keys:
+            updates["OPENAI_API_KEYS"] = ",".join(
+                k.strip() for k in raw_keys.replace("\n", ",").split(",") if k.strip()
+            )
+    if "openai_base_url" in data and data.get("openai_base_url") is not None:
+        updates["OPENAI_BASE_URL"] = str(data.get("openai_base_url") or "").strip()
+    if "openai_model" in data and (data.get("openai_model") or "").strip():
+        updates["OPENAI_MODEL"] = str(data.get("openai_model") or "").strip()
+    if "telegram_bot_token" in data and (data.get("telegram_bot_token") or "").strip():
+        updates["TELEGRAM_BOT_TOKEN"] = str(data.get("telegram_bot_token") or "").strip()
+    if "telegram_staff_chat_id" in data and data.get("telegram_staff_chat_id") is not None:
+        updates["TELEGRAM_STAFF_CHAT_ID"] = str(data.get("telegram_staff_chat_id") or "").strip()
+
+    if not updates:
+        raise HTTPException(400, "Không có thông tin mới nào để cập nhật")
+
+    _update_env_values(updates)
+    for k, v in updates.items():
+        os.environ[k] = v
+        setattr(settings, k, v)
+    get_settings.cache_clear()
+
+    # Reset client cache nếu có để áp dụng key mới ngay lập tức
+    if hasattr(ai_engine, "_clients") and isinstance(ai_engine._clients, dict):
+        ai_engine._clients.clear()
+    ai_engine._active_key_index = 0
+
+    return {
+        "success": True,
+        "message": f"Đã lưu cấu hình AI & Telegram ({len(settings.get_openai_api_keys())} API key) và áp dụng ngay!",
+        "openai_keys_count": len(settings.get_openai_api_keys()),
+        "has_telegram_token": bool(settings.TELEGRAM_BOT_TOKEN and not settings.TELEGRAM_BOT_TOKEN.startswith("your_")),
     }
 
 
@@ -424,6 +579,7 @@ async def system_status(db: AsyncSession = Depends(get_db), _=Depends(verify_aut
     """Trạng thái các dịch vụ, Follow-up & Khung giờ hoạt động"""
     from app.services.followup_service import followup_service
     from app.services.comment_service import comment_service
+    from updater_core import BASE_DIR, get_local_version
 
     pancake_status = await pancake_inbox.test_connection()
     openai_status = await ai_engine.test_connection()
@@ -452,7 +608,93 @@ async def system_status(db: AsyncSession = Depends(get_db), _=Depends(verify_aut
         "sent_today_followups": sent_today,
         "comments_enabled": cm_cfg["enabled"],
         "missing_configs": missing,
-        "app_version": settings.APP_VERSION,
+        "app_version": get_local_version(BASE_DIR) or settings.APP_VERSION,
+    }
+
+
+@router.get("/system/update-check")
+async def check_system_update(_=Depends(verify_auth)):
+    """Kiểm tra phiên bản mới từ GitHub Auto Update (version.json)."""
+    import asyncio
+    from updater_core import BASE_DIR, get_local_version, is_newer_version, load_update_config
+    from updater import fetch_remote_manifest
+
+    current_ver = get_local_version(BASE_DIR) or settings.APP_VERSION
+    cfg = load_update_config(BASE_DIR)
+    version_url = (cfg.get("version_url") or "").strip()
+    if not version_url:
+        return {
+            "current_version": current_ver,
+            "latest_version": current_ver,
+            "has_update": False,
+            "changelog": "",
+            "error": "Chưa cấu hình version_url trong update_config.json",
+        }
+
+    try:
+        manifest = await asyncio.to_thread(fetch_remote_manifest, version_url, 8.0)
+        latest_ver = str(manifest.get("version") or current_ver).strip()
+        has_update = is_newer_version(latest_ver, current_ver)
+        changelog = str(manifest.get("changelog") or manifest.get("notes") or "").strip()
+        return {
+            "current_version": current_ver,
+            "latest_version": latest_ver,
+            "has_update": has_update,
+            "changelog": changelog,
+            "error": None,
+        }
+    except Exception as e:
+        logger.warning(f"Kiểm tra cập nhật thất bại: {e}")
+        return {
+            "current_version": current_ver,
+            "latest_version": current_ver,
+            "has_update": False,
+            "changelog": "",
+            "error": f"Không kiểm tra được phiên bản mới: {e}",
+        }
+
+
+@router.post("/system/update-now")
+async def trigger_system_update(_=Depends(verify_auth)):
+    """Kích hoạt updater.py --once (hoặc updater.pyc) chạy nền độc lập để tự động cập nhật."""
+    import subprocess
+    import sys
+    from updater_core import BASE_DIR
+
+    updater_script = BASE_DIR / "updater.py"
+    if not updater_script.exists():
+        updater_script = BASE_DIR / "updater.pyc"
+    if not updater_script.exists():
+        raise HTTPException(404, "Không tìm thấy updater.py hoặc updater.pyc trên máy")
+
+    py_exe = BASE_DIR / "venv" / "Scripts" / "python.exe"
+    python_bin = str(py_exe) if py_exe.exists() else sys.executable
+
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+
+    try:
+        subprocess.Popen(
+            [python_bin, str(updater_script), "--once"],
+            cwd=str(BASE_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+    except Exception as e:
+        logger.error(f"Không thể khởi chạy updater: {e}")
+        raise HTTPException(500, f"Không thể khởi chạy tiến trình cập nhật: {e}")
+
+    return {
+        "started": True,
+        "message": "Đang tải và cập nhật phiên bản mới... Ứng dụng sẽ tự khởi động lại trong giây lát.",
     }
 
 
@@ -596,10 +838,13 @@ async def get_logs(
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=200),
     level: Optional[str] = None,
+    today_only: bool = Query(True),
     db: AsyncSession = Depends(get_db),
     _=Depends(verify_auth),
 ):
     stmt = select(SystemLog).order_by(desc(SystemLog.created_at))
+    if today_only:
+        stmt = stmt.where(SystemLog.created_at >= conversation_service.get_today_start_utc())
     if level:
         stmt = stmt.where(SystemLog.level == level)
     stmt = stmt.offset((page - 1) * limit).limit(limit)

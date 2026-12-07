@@ -9,6 +9,7 @@ import logging
 import os
 import hashlib
 import hmac
+import time
 from datetime import datetime
 from typing import Optional
 import httpx
@@ -35,6 +36,8 @@ class PancakeInboxService:
     def __init__(self):
         self._client: Optional[httpx.AsyncClient] = None
         self._uploaded_content_cache: dict[str, str] = {}  # image_url -> content_id
+        self._recent_sent: dict[str, float] = {}  # dedup_key -> monotonic ts
+        self._dedup_window_sec: float = 60.0
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -259,6 +262,26 @@ class PancakeInboxService:
         if not clean_msg and not content_ids:
             raise ValueError("Nội dung tin nhắn và ảnh không được cùng trống")
 
+        # Chặn gửi trùng nội dung giống hệt nhau tới cùng 1 khách trong 60s (kể cả khi Pancake 500/timeout)
+        now_mono = time.monotonic()
+        if len(self._recent_sent) > 1000:
+            cutoff = now_mono - self._dedup_window_sec
+            self._recent_sent = {k: v for k, v in self._recent_sent.items() if v >= cutoff}
+        if len(self._uploaded_content_cache) > 2000:
+            self._uploaded_content_cache.clear()
+
+        sig_raw = f"{conversation_id}::{clean_msg}::{'|'.join(sorted(urls))}"
+        dedup_key = hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()
+        last_ts = self._recent_sent.get(dedup_key)
+        if last_ts is not None and (now_mono - last_ts) < self._dedup_window_sec:
+            logger.warning(
+                f"⏭️ Chặn gửi trùng tới conversation {conversation_id} (trong {int(self._dedup_window_sec)}s)"
+            )
+            return {"success": True, "deduplicated": True}
+
+        # Đánh dấu trước khi POST để tránh race-condition hoặc retry sau lỗi 500/timeout
+        self._recent_sent[dedup_key] = now_mono
+
         client = await self._get_client()
         url = f"{PAGES_API}/pages/{pid}/conversations/{conversation_id}/messages"
         params = self._auth_params(access_token=tok)
@@ -284,9 +307,17 @@ class PancakeInboxService:
                 logger.info(f"✅ Đã gửi tin nhắn text tới conversation {conversation_id}")
 
             return last_result
-        except (httpx.HTTPStatusError, PancakeAPIError) as e:
+        except httpx.HTTPStatusError as e:
+            # Nếu Pancake từ chối chắc chắn (4xx) thì bỏ đánh dấu dedup; giữ nguyên với 5xx vì Pancake có thể đã gửi rồi
+            if 400 <= e.response.status_code < 500:
+                self._recent_sent.pop(dedup_key, None)
             logger.error(f"send_message {conversation_id} error: {e}")
-            raise PancakeAPIError(f"Không gửi được tin nhắn: {e}")
+            raise PancakeAPIError(f"Không gửi được tin nhắn: {e}", e.response.status_code)
+        except PancakeAPIError as e:
+            if 400 <= e.status_code < 500:
+                self._recent_sent.pop(dedup_key, None)
+            logger.error(f"send_message {conversation_id} error: {e}")
+            raise PancakeAPIError(f"Không gửi được tin nhắn: {e}", e.status_code)
         except httpx.RequestError as e:
             raise PancakeAPIError(f"Lỗi kết nối khi gửi tin: {e}")
 
@@ -389,17 +420,17 @@ class PancakeInboxService:
                 raw_text = re.sub(r"<[^>]+>", " ", raw_text).strip()
             result["message"] = raw_text
 
-            # Trích xuất text từ attachments (VD: bài quảng cáo "V150/ ..." hoặc "DMT21/...")
+            # Trích xuất CONTENT bài viết từ attachments (chỉ lấy nội dung content, không lấy title/name ảnh)
             att_parts = []
             for att in (message.get("attachments") or []):
                 if not isinstance(att, dict):
                     continue
-                for key in ("name", "title", "description", "message", "text", "body", "caption"):
+                for key in ("description", "message", "text", "body", "caption"):
                     if att.get(key):
                         att_parts.append(str(att[key]))
                 for pa in (att.get("post_attachments") or []):
                     if isinstance(pa, dict):
-                        for key in ("description", "title", "name", "message", "text", "caption"):
+                        for key in ("description", "message", "text", "body", "caption"):
                             if pa.get(key):
                                 att_parts.append(str(pa[key]))
                 comment = att.get("comment") or {}

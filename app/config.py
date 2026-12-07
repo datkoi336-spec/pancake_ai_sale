@@ -19,7 +19,7 @@ class Settings(BaseSettings):
 
     # ── App ──────────────────────────────────────────────────────────────
     APP_NAME: str = "Pancake AI Sale"
-    APP_VERSION: str = "1.1.2"
+    APP_VERSION: str = "1.1.3"
     DEBUG: bool = False
 
     @field_validator("DEBUG", mode="before")
@@ -74,8 +74,8 @@ class Settings(BaseSettings):
     TELEGRAM_STAFF_CHAT_ID: str = ""
 
     # ── Logic nhân viên ──────────────────────────────────────────────────
-    # Thời gian chờ trước khi AI tiếp quản (giây) - mặc định 30s
-    STAFF_TAKEOVER_TIMEOUT: int = 30
+    # Thời gian chờ trước khi AI tiếp quản (giây) - mặc định 9s
+    STAFF_TAKEOVER_TIMEOUT: int = 9
     # Polling interval khi không dùng webhook (giây)
     POLLING_INTERVAL: int = 10
     # Số tin nhắn lịch sử tối đa đưa vào context AI

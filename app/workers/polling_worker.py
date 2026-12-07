@@ -3,6 +3,7 @@ Polling Worker - Chạy nền, poll Pancake API mỗi POLLING_INTERVAL giây
 Dùng khi không cấu hình webhook hoặc webhook không hoạt động
 """
 import asyncio
+from collections import OrderedDict
 import logging
 import time
 from datetime import datetime
@@ -15,10 +16,28 @@ from app.services.conversation_service import conversation_service
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
-# Lưu ID tin nhắn đã xử lý (tránh xử lý trùng)
-_processed_message_ids: set[str] = set()
-_last_conversation_check: dict[str, str] = {}  # conv_id → last_msg_id
-_conv_seen_map: dict[str, bool] = {}  # conv_id → seen status from Pancake
+# Lưu ID tin nhắn đã xử lý (tránh xử lý trùng, tự loại mục cũ nhất để không tràn RAM & không xóa trắng đột ngột)
+_MAX_PROCESSED_IDS = 5000
+_MAX_CONV_TRACK = 3000
+_processed_message_ids: OrderedDict[str, None] = OrderedDict()
+_last_conversation_check: OrderedDict[str, str] = OrderedDict()  # conv_id → last_msg_id
+_conv_seen_map: OrderedDict[str, bool] = OrderedDict()  # conv_id → seen status from Pancake
+
+
+def _mark_processed_id(msg_id: str) -> None:
+    if msg_id in _processed_message_ids:
+        _processed_message_ids.move_to_end(msg_id)
+    else:
+        _processed_message_ids[msg_id] = None
+        while len(_processed_message_ids) > _MAX_PROCESSED_IDS:
+            _processed_message_ids.popitem(last=False)
+
+
+def _set_bounded(store: OrderedDict, key: str, value, max_size: int = _MAX_CONV_TRACK) -> None:
+    store[key] = value
+    store.move_to_end(key)
+    while len(store) > max_size:
+        store.popitem(last=False)
 
 
 class PollingWorker:
@@ -27,6 +46,8 @@ class PollingWorker:
         self._task: asyncio.Task = None
         self._initial_sync_done = False
         self._started_at: datetime = None
+        self._page_error_counts: dict[str, int] = {}
+        self._page_backoff_until: dict[str, float] = {}
 
     async def start(self):
         """Khởi động polling worker"""
@@ -89,11 +110,19 @@ class PollingWorker:
             return
 
         conversations = []
+        # Đồng bộ lần đầu lấy tối đa 5 trang; các chu kỳ sau chỉ lấy 2 trang mới nhất để giảm 60% tải Pancake API
+        max_pages = 5 if not self._initial_sync_done else 2
+        now_mono = time.monotonic()
+
         for pid, tok in settings.get_pancake_pages():
+            backoff_until = self._page_backoff_until.get(pid, 0.0)
+            if now_mono < backoff_until:
+                logger.debug(f"⏸️ Page {pid} đang tạm giãn nhịp thêm {int(backoff_until - now_mono)}s sau lỗi Pancake")
+                continue
             try:
                 page_convs = []
                 total = 0
-                for page_num in range(1, 6):
+                for page_num in range(1, max_pages + 1):
                     data = await pancake_inbox.get_conversations(
                         page=page_num, page_id=pid, access_token=tok
                     )
@@ -103,6 +132,9 @@ class PollingWorker:
                     if not batch or (total and len(page_convs) >= total):
                         break
                     await asyncio.sleep(0.2)
+
+                self._page_error_counts[pid] = 0
+                self._page_backoff_until.pop(pid, None)
 
                 # Loại bỏ trùng conv_id trước khi sort và cắt top 30
                 deduped = []
@@ -115,7 +147,11 @@ class PollingWorker:
                 deduped.sort(key=lambda c: str(c.get("updated_at") or ""), reverse=True)
                 conversations.extend(deduped[:30])
             except PancakeAPIError as e:
-                logger.error(f"Pancake API error (Page {pid}): {e}")
+                err_cnt = self._page_error_counts.get(pid, 0) + 1
+                self._page_error_counts[pid] = err_cnt
+                wait_sec = min(120, 15 * (2 ** (err_cnt - 1)))
+                self._page_backoff_until[pid] = time.monotonic() + wait_sec
+                logger.error(f"Pancake API error (Page {pid}, lần {err_cnt}): {e} → tạm nghỉ {wait_sec}s")
 
         # Loại bỏ trùng conv_id nếu có
         unique_convs = []
@@ -166,7 +202,7 @@ class PollingWorker:
             await comment_service.poll_and_reply_comments(db)
 
     async def _check_unreplied_conversations(self, db):
-        """Nếu nhân viên không rep sau STAFF_TAKEOVER_TIMEOUT (mặc định 45 giây), bot tự rep tin khách chưa xử lý"""
+        """Nếu nhân viên không rep sau STAFF_TAKEOVER_TIMEOUT (mặc định 9 giây), bot tự rep tin khách chưa xử lý"""
         if not self._started_at:
             return
         from sqlalchemy import select
@@ -200,23 +236,23 @@ class PollingWorker:
             if not can_send:
                 continue
 
-            msg_stmt = (
+            # Bắt buộc tin nhắn cuối cùng trong hội thoại phải là của KHÁCH (nếu AI/nhân viên đã nhắn sau cùng thì KHÔNG rep)
+            latest_stmt = (
                 select(Message)
-                .where(
-                    Message.conversation_id == conv.id,
-                    Message.sender == MessageSender.CUSTOMER,
-                    Message.processed == False,
-                    Message.created_at >= recent_cutoff,
-                )
-                .order_by(Message.created_at.desc())
+                .where(Message.conversation_id == conv.id)
+                .order_by(Message.created_at.desc(), Message.id.desc())
                 .limit(1)
             )
-            pending_msg = (await db.execute(msg_stmt)).scalar_one_or_none()
-            if pending_msg:
-                # Nếu tin nhắn đã có SĐT thì không tự động nhắn lại (để sale xử lý)
-                if re.search(AIEngine.PHONE_PATTERN, pending_msg.content or ""):
-                    continue
-                targets.append((conv.id, pending_msg.id))
+            latest_msg = (await db.execute(latest_stmt)).scalar_one_or_none()
+            if not latest_msg or latest_msg.sender != MessageSender.CUSTOMER:
+                continue
+            if latest_msg.processed or (latest_msg.created_at and latest_msg.created_at < recent_cutoff):
+                continue
+
+            # Nếu tin nhắn đã có SĐT thì không tự động nhắn lại (để sale xử lý)
+            if re.search(AIEngine.PHONE_PATTERN, latest_msg.content or ""):
+                continue
+            targets.append((conv.id, latest_msg.id))
 
         if not targets:
             return
@@ -250,7 +286,7 @@ class PollingWorker:
         conv_id = str(conv_data.get("id", ""))
         if not conv_id:
             return
-        _conv_seen_map[conv_id] = bool(conv_data.get("seen", False))
+        _set_bounded(_conv_seen_map, conv_id, bool(conv_data.get("seen", False)))
 
         page_id = str(conv_data.get("page_id") or settings.PANCAKE_PAGE_ID)
         customers = conv_data.get("customers") or []
@@ -295,9 +331,7 @@ class PollingWorker:
             return
 
         if updated_at_key:
-            _last_conversation_check[conv_id] = updated_at_key
-            if len(_last_conversation_check) > 5000:
-                _last_conversation_check.clear()
+            _set_bounded(_last_conversation_check, conv_id, updated_at_key)
 
         messages = msg_data.get("messages") or msg_data.get("data") or []
         if not messages:
@@ -319,7 +353,7 @@ class PollingWorker:
             msg_content = parsed.get("message") or ""
             att_text = parsed.get("attachment_text") or ""
             if not msg_content and not att_text:
-                _processed_message_ids.add(msg_id)
+                _mark_processed_id(msg_id)
                 continue
 
             # Nếu tin nhắn chỉ có đính kèm quảng cáo (VD: DMT21/...), lưu nội dung đính kèm làm ngữ cảnh
@@ -352,10 +386,7 @@ class PollingWorker:
                     attachment_text=att_text,
                 )
 
-            _processed_message_ids.add(msg_id)
-            # Giới hạn set size
-            if len(_processed_message_ids) > 10000:
-                _processed_message_ids.clear()
+            _mark_processed_id(msg_id)
 
 
 polling_worker = PollingWorker()

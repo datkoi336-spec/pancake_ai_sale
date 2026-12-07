@@ -59,8 +59,14 @@ async def test_followup_schedule_and_3_stages(db_session):
     msg_4h = svc.render_stage_message("4h", cfg, "Noi")
     assert "20.000" in msg_4h
 
-    # Create a conversation inactive for 35 minutes
-    now = datetime.utcnow()
+    # Create a conversation inactive for 35 minutes (pinned midday UTC+7 so test never flakes at 00:00)
+    fixed_now = datetime(2026, 12, 8, 5, 0, 0)  # 12:00 UTC+7
+
+    class _MiddayDatetime(datetime):
+        @classmethod
+        def utcnow(cls):
+            return fixed_now
+
     conv = Conversation(
         pancake_conversation_id="FU_30M_TEST",
         page_id="page1",
@@ -69,7 +75,7 @@ async def test_followup_schedule_and_3_stages(db_session):
         status=ConversationStatus.AI_ACTIVE,
         ai_enabled=True,
         order_notified=False,
-        last_customer_message_at=now - timedelta(minutes=35),
+        last_customer_message_at=fixed_now - timedelta(minutes=35),
     )
     db_session.add(conv)
     await db_session.commit()
@@ -79,11 +85,13 @@ async def test_followup_schedule_and_3_stages(db_session):
         sender=MessageSender.CUSTOMER,
         content="ສິນຄ້ານີ້ລາຄາເທົ່າໃດ?",
         processed=True,
+        created_at=fixed_now - timedelta(minutes=35),
     ))
     await db_session.commit()
 
     # Force run sends 30m stage once
-    with patch("app.services.followup_service.pancake_inbox.send_message", new=AsyncMock(return_value={"ok": True})) as mock_send:
+    with patch("app.services.followup_service.datetime", _MiddayDatetime), \
+         patch("app.services.followup_service.pancake_inbox.send_message", new=AsyncMock(return_value={"ok": True})) as mock_send:
         sent1 = await svc.run_followups(db_session, force=True)
         assert sent1 == 1
         assert mock_send.await_count == 1
@@ -552,20 +560,27 @@ async def test_followup_custom_stage_minutes(db_session):
     assert saved["stage_2h_minutes"] == 60
     assert saved["stage_4h_minutes"] == 180
 
-    # Customer messaged 20 minutes ago -> triggers custom 15m stage
-    now = datetime.utcnow()
+    # Customer messaged 20 minutes ago -> triggers custom 15m stage (pinned midday UTC+7)
+    fixed_now = datetime(2026, 12, 8, 5, 0, 0)
+
+    class _MiddayDatetime(datetime):
+        @classmethod
+        def utcnow(cls):
+            return fixed_now
+
     conv = Conversation(
         pancake_conversation_id="p_custom_min_1",
         page_id="p_1",
         customer_name="Custom Min Customer",
         status=ConversationStatus.AI_ACTIVE,
         ai_enabled=True,
-        last_customer_message_at=now - timedelta(minutes=20),
+        last_customer_message_at=fixed_now - timedelta(minutes=20),
     )
     db_session.add(conv)
     await db_session.commit()
 
-    with patch("app.services.followup_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
+    with patch("app.services.followup_service.datetime", _MiddayDatetime), \
+         patch("app.services.followup_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
         sent = await svc.run_followups(db_session)
         assert sent == 1
         mock_send.assert_awaited_once()
@@ -640,18 +655,26 @@ async def test_followup_stage_photo_sent(db_session, tmp_path):
         {"enabled": True, "stage_30m_minutes": 10, "photo_30m": str(img_file)},
     )
 
+    fixed_now = datetime(2026, 12, 8, 5, 0, 0)
+
+    class _MiddayDatetime(datetime):
+        @classmethod
+        def utcnow(cls):
+            return fixed_now
+
     conv = Conversation(
         pancake_conversation_id="p_photo_fu_1",
         page_id="p_1",
         customer_name="Photo FU",
         status=ConversationStatus.AI_ACTIVE,
         ai_enabled=True,
-        last_customer_message_at=datetime.utcnow() - timedelta(minutes=20),
+        last_customer_message_at=fixed_now - timedelta(minutes=20),
     )
     db_session.add(conv)
     await db_session.commit()
 
-    with patch("app.services.followup_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
+    with patch("app.services.followup_service.datetime", _MiddayDatetime), \
+         patch("app.services.followup_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
         sent = await svc.run_followups(db_session)
         assert sent == 1
         mock_send.assert_awaited_once()
@@ -852,6 +875,20 @@ async def test_page_greeting_ending_with_product_code_still_sends_quick_reply(db
     await db_session.refresh(conv)
 
     now = datetime.utcnow()
+    # Ad post with CONTENT containing CG352
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="[Quảng cáo/Đính kèm]: cg352... 🔥 ເຄື່ອງຍິງຕະປູໄຟຟ້າ",
+        raw_payload=json.dumps({
+            "attachments": [{
+                "ad_id": "12025",
+                "post_attachments": [{"description": "cg352... 🔥 ເຄື່ອງຍິງຕະປູໄຟຟ້າ"}],
+            }]
+        }),
+        processed=True,
+        created_at=now - timedelta(seconds=20),
+    ))
     # Page welcome greeting ending with /cg352 (no price)
     db_session.add(Message(
         conversation_id=conv.id,
@@ -961,6 +998,20 @@ async def test_short_ad_title_echo_does_not_block_quick_reply_and_photos(db_sess
     await db_session.refresh(conv)
 
     now = datetime.utcnow()
+    # Ad post with CONTENT containing T600
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="[Quảng cáo/Đính kèm]: T600 !! ເສົາອາກາດໂທລະທັດ",
+        raw_payload=json.dumps({
+            "attachments": [{
+                "ad_id": "12025600",
+                "post_attachments": [{"description": "T600 !! ເສົາອາກາດໂທລະທັດ"}],
+            }]
+        }),
+        processed=True,
+        created_at=now - timedelta(seconds=20),
+    ))
     # Short STAFF echo of ad title + photo (no price)
     db_session.add(Message(
         conversation_id=conv.id,
@@ -986,3 +1037,288 @@ async def test_short_ad_title_echo_does_not_block_quick_reply_and_photos(db_sess
         mock_send.assert_awaited_once()
         assert "T600" in mock_send.await_args.args[1]
         assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/t600.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_strict_post_content_code_matching_t46(db_session):
+    import json
+    from app.models.product import Product
+    from app.services.conversation_service import ConversationService
+
+    p_t46 = Product(
+        code="T46",
+        name="Quan jogger T46",
+        price=149000,
+        is_active=True,
+        auto_reply_template=json.dumps([
+            {"text": "T46 ກາງເກງ jogger ລາຄາ 149,000 ກີບ", "photos": ["https://example.com/t46.jpg"]}
+        ]),
+    )
+    p_wrong = Product(
+        code="SP99",
+        name="San pham nhieu SP99",
+        price=999000,
+        is_active=True,
+        auto_reply_template=json.dumps([{"text": "WRONG SP99", "photos": []}]),
+    )
+    conv = Conversation(
+        pancake_conversation_id="p_t46_strict_1",
+        page_id="p_1",
+        customer_name="SP99 Touy Vilaynip",
+        status=ConversationStatus.AI_ACTIVE,
+    )
+    db_session.add_all([p_t46, p_wrong, conv])
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    now = datetime.utcnow()
+    # Ad post: title/name/image url contain SP99, but post CONTENT (description) contains T46!
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="[Quảng cáo/Đính kèm]: T46 👖 ກາງເກງ jogger ຜ້າກຳມະຢີກັນ (ຜ້າລາຍກັນ)",
+        raw_payload=json.dumps({
+            "attachments": [{
+                "ad_id": "120251771347120670",
+                "title": "SP99 Tieu de bai viet",
+                "name": "SP99_photo.jpg",
+                "post_attachments": [{
+                    "title": "SP99 Title",
+                    "name": "SP99.jpg",
+                    "url": "https://content.pancake.vn/SP99.jpg",
+                    "description": "T46 👖 ກາງເກງ jogger ຜ້າກຳມະຢີກັນ (ຜ້າລາຍກັນ)",
+                }],
+            }]
+        }),
+        processed=True,
+        created_at=now - timedelta(seconds=15),
+    ))
+    # Customer message mentions SP99 -> MUST be ignored in favor of post CONTENT (T46)!
+    cust_msg = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="SP99 ຊ່ວຍເຊັກລາຄາສິນຄ້າໜ່ອຍໄດ້ໄໝ",
+        processed=False,
+        created_at=now,
+    )
+    db_session.add(cust_msg)
+    await db_session.commit()
+    await db_session.refresh(cust_msg)
+
+    cs = ConversationService()
+    with patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
+        await cs._reply_to_customer_message(db_session, conv, cust_msg, cust_msg.content)
+        mock_send.assert_awaited_once()
+        assert "T46" in mock_send.await_args.args[1]
+        assert "SP99" not in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/t46.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_daily_reset_stats_orders_and_logs(db_session):
+    from app.models.order import Order, OrderStatus
+    from app.models.system_log import SystemLog
+    from app.services.conversation_service import ConversationService
+
+    cs = ConversationService()
+    today_start = cs.get_today_start_utc()
+    yesterday = today_start - timedelta(hours=5)
+    today_now = today_start + timedelta(minutes=30)
+
+    # Yesterday data -> must NOT be counted in today's stats
+    old_conv = Conversation(
+        pancake_conversation_id="p_old_day",
+        page_id="p_1",
+        customer_name="Old Customer",
+        status=ConversationStatus.CLOSED_ORDER,
+        first_customer_message_at=yesterday,
+        last_customer_message_at=yesterday,
+        created_at=yesterday,
+    )
+    db_session.add(old_conv)
+    await db_session.flush()
+    db_session.add(Message(
+        conversation_id=old_conv.id, sender=MessageSender.AI, content="Old AI", created_at=yesterday
+    ))
+    db_session.add(Order(
+        conversation_id=old_conv.id, customer_name="Old", total_amount=100000, created_at=yesterday
+    ))
+    db_session.add(SystemLog(level="info", component="test", message="Old log", created_at=yesterday))
+
+    # Today data -> MUST be counted
+    c1 = Conversation(
+        pancake_conversation_id="p_today_1",
+        page_id="p_1",
+        customer_name="Today AI",
+        status=ConversationStatus.AI_ACTIVE,
+        first_customer_message_at=today_now,
+        last_customer_message_at=today_now,
+        created_at=today_now,
+    )
+    c2 = Conversation(
+        pancake_conversation_id="p_today_2",
+        page_id="p_1",
+        customer_name="Today Order",
+        status=ConversationStatus.CLOSED_ORDER,
+        first_customer_message_at=today_now,
+        last_customer_message_at=today_now,
+        created_at=today_now,
+    )
+    c3 = Conversation(
+        pancake_conversation_id="p_today_3",
+        page_id="p_1",
+        customer_name="Today Escalate",
+        status=ConversationStatus.ESCALATED,
+        first_customer_message_at=today_now,
+        last_customer_message_at=today_now,
+        created_at=today_now,
+    )
+    db_session.add_all([c1, c2, c3])
+    await db_session.flush()
+    db_session.add(Message(conversation_id=c1.id, sender=MessageSender.AI, content="Hi today", created_at=today_now))
+    db_session.add(Order(conversation_id=c2.id, customer_name="Today Order", total_amount=200000, created_at=today_now))
+    await db_session.commit()
+
+    stats = await cs.get_stats(db_session)
+    assert stats["total_conversations"] == 3
+    assert stats["ai_active"] == 1
+    assert stats["closed_orders"] == 1
+    assert stats["escalated"] == 1
+    assert stats["ai_messages_sent"] == 1
+    assert stats["conversion_rate"] == 33.3
+
+
+@pytest.mark.asyncio
+async def test_no_ai_reply_when_last_message_is_ai_or_staff(db_session):
+    from app.services.conversation_service import ConversationService
+
+    cs = ConversationService()
+    conv = Conversation(
+        pancake_conversation_id="p_no_unsolicited_1",
+        page_id="p_1",
+        customer_name="Quiet Customer",
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+    )
+    db_session.add(conv)
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    now = datetime.utcnow()
+    # Customer sent a message earlier (unprocessed), then AI sent Follow-up after it
+    cust_msg = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="ລາຄາເທົ່າໃດ?",
+        processed=False,
+        created_at=now - timedelta(minutes=35),
+    )
+    ai_followup = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.AI,
+        content="❤️ ລູກຄ້າສາມາດສັ່ງຊື້ກັບທາງຮ້ານໄດ້ຢ່າງສະບາຍໃຈເດີ",
+        processed=True,
+        created_at=now - timedelta(minutes=5),
+    )
+    db_session.add_all([cust_msg, ai_followup])
+    await db_session.commit()
+    await db_session.refresh(cust_msg)
+
+    # reply_to_pending_message MUST NOT send anything because last message is already AI!
+    with patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
+        await cs.reply_to_pending_message(db_session, conv, cust_msg)
+        mock_send.assert_not_awaited()
+        assert cust_msg.processed is True
+
+
+@pytest.mark.asyncio
+async def test_pancake_send_message_deduplicates_within_window():
+    from unittest.mock import MagicMock
+    from app.services.pancake_inbox import PancakeInboxService
+
+    svc = PancakeInboxService()
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status = MagicMock()
+    fake_resp.json = MagicMock(return_value={"success": True, "id": "m_1"})
+
+    fake_client = AsyncMock()
+    fake_client.post = AsyncMock(return_value=fake_resp)
+
+    with patch.object(svc, "_check_configured", return_value=None), \
+         patch.object(svc, "_resolve_page", return_value=("p1", "tok1")), \
+         patch.object(svc, "_get_client", new=AsyncMock(return_value=fake_client)):
+        r1 = await svc.send_message("p1_conv_dup", message="1 ຊຸດ 199,000 ກີບ")
+        r2 = await svc.send_message("p1_conv_dup", message="1 ຊຸດ 199,000 ກີບ")
+
+    assert r1.get("success") is True
+    assert r2.get("deduplicated") is True
+    assert fake_client.post.await_count == 1
+
+
+def test_polling_worker_bounded_memory_evicts_oldest():
+    from collections import OrderedDict
+    from app.workers.polling_worker import _set_bounded
+
+    store = OrderedDict()
+    for i in range(10):
+        _set_bounded(store, f"k{i}", i, max_size=4)
+    assert list(store.keys()) == ["k6", "k7", "k8", "k9"]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_conversation_search_messages_and_order_csv(db_session):
+    from app.api.dashboard_api import list_conversations, get_conversation_messages, export_orders_csv
+    from app.models.order import Order
+
+    now = datetime.utcnow()
+    conv = Conversation(
+        pancake_conversation_id="p_search_1",
+        page_id="p_1",
+        customer_name="Somchai Vientiane",
+        customer_phone="02055556666",
+        status=ConversationStatus.ESCALATED,
+        ai_enabled=False,
+        updated_at=now,
+        created_at=now,
+    )
+    db_session.add(conv)
+    await db_session.flush()
+    db_session.add_all([
+        Message(conversation_id=conv.id, sender=MessageSender.CUSTOMER, content="ສະບາຍດີ", created_at=now - timedelta(minutes=2)),
+        Message(conversation_id=conv.id, sender=MessageSender.AI, content="ສະບາຍດີເຈົ້າ", created_at=now - timedelta(minutes=1)),
+        Order(conversation_id=conv.id, customer_name="Somchai Vientiane", customer_phone="02055556666", customer_address="Vientiane", total_amount=199000, created_at=now),
+    ])
+    await db_session.commit()
+
+    found = await list_conversations(page=1, limit=20, status="escalated", search="0205555", db=db_session)
+    assert len(found) == 1
+    assert found[0]["customer_name"] == "Somchai Vientiane"
+
+    hist = await get_conversation_messages("p_search_1", limit=50, db=db_session)
+    assert len(hist["messages"]) == 2
+    assert hist["messages"][0]["sender"] == "customer"
+    assert hist["messages"][1]["sender"] == "ai"
+
+    csv_resp = await export_orders_csv(today_only=True, db=db_session)
+    chunks = []
+    async for chunk in csv_resp.body_iterator:
+        chunks.append(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
+    csv_text = b"".join(chunks).decode("utf-8-sig")
+    assert "Somchai Vientiane" in csv_text
+    assert "02055556666" in csv_text
+
+
+@pytest.mark.asyncio
+async def test_dashboard_update_check_endpoint():
+    from app.api.dashboard_api import check_system_update
+
+    with patch("updater_core.get_local_version", return_value="1.1.2"), \
+         patch("updater_core.load_update_config", return_value={"version_url": "https://example.com/version.json"}), \
+         patch("updater.fetch_remote_manifest", return_value={"version": "1.1.3", "changelog": "Fix & UI"}):
+        res = await check_system_update()
+
+    assert res["current_version"] == "1.1.2"
+    assert res["latest_version"] == "1.1.3"
+    assert res["has_update"] is True
+    assert res["changelog"] == "Fix & UI"
+    assert res["error"] is None

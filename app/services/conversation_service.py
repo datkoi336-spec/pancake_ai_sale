@@ -255,6 +255,22 @@ class ConversationService:
         """Trả lời tin nhắn khách hàng đang chờ (sau khi nhân viên hết timeout 3 phút)"""
         lock = get_conversation_lock(conv.pancake_conversation_id)
         async with lock:
+            await db.refresh(msg)
+            if msg.processed:
+                return
+            # Chỉ trả lời khi tin nhắn MỚI NHẤT trong hội thoại thực sự là của KHÁCH HÀNG
+            latest_msg = (
+                await db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == conv.id)
+                    .order_by(Message.created_at.desc(), Message.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if not latest_msg or latest_msg.sender != MessageSender.CUSTOMER or latest_msg.id != msg.id:
+                msg.processed = True
+                await db.commit()
+                return
             can_send, reason = await staff_control.can_ai_send(db, conv.pancake_conversation_id)
             if not can_send:
                 return
@@ -367,6 +383,51 @@ class ConversationService:
                     if url not in urls:
                         urls.append(url)
         return urls
+
+    @staticmethod
+    def _extract_post_content(raw_payload: Optional[str | dict], content_text: str = "") -> str:
+        """
+        Chỉ trích xuất phần CONTENT thực sự của bài viết/quảng cáo từ payload Pancake.
+        TUYỆT ĐỐI KHÔNG lấy từ tên ảnh, URL ảnh, tiêu đề (title/name), tên hội thoại hay tin nhắn khách.
+        """
+        parts: list[str] = []
+        raw = raw_payload
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                raw = None
+        if isinstance(raw, dict):
+            msg_obj = raw.get("message") if isinstance(raw.get("message"), dict) else raw
+            for att in (msg_obj.get("attachments") or []):
+                if not isinstance(att, dict):
+                    continue
+                for pa in (att.get("post_attachments") or []):
+                    if isinstance(pa, dict):
+                        for key in ("description", "message", "body", "caption", "text"):
+                            val = pa.get(key)
+                            if val and isinstance(val, str) and val.strip():
+                                parts.append(val.strip())
+                for key in ("description", "message", "body", "caption", "text"):
+                    val = att.get(key)
+                    if val and isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+        if parts:
+            return "\n".join(parts)
+
+        # Fallback nếu đã được lưu sẵn dạng "[Quảng cáo/Đính kèm]: <CONTENT>" (loại bỏ ảnh/ghi âm)
+        txt = (content_text or "").strip()
+        if txt.startswith("[Quảng cáo/Đính kèm]:"):
+            body = txt[len("[Quảng cáo/Đính kèm]:"):].strip()
+            clean_lines = [
+                ln.strip() for ln in body.splitlines()
+                if ln.strip()
+                and ln.strip() not in ("[Hình ảnh]", "[Ghi âm]")
+                and not ln.strip().lower().startswith("audioclip-")
+                and not re.match(r"^[\w\-]+\.(jpg|jpeg|png|webp|gif|mp4|mp3|ogg|m4a)$", ln.strip(), re.IGNORECASE)
+            ]
+            return "\n".join(clean_lines)
+        return ""
 
     async def _reply_to_customer_message(
         self,
@@ -511,12 +572,20 @@ class ConversationService:
                 await db.commit()
                 return
 
-            # 6b. Kiểm tra mã sản phẩm xuất hiện ở bất kỳ đâu trong bài quảng cáo hoặc tin nhắn khách
+            # 6b. QUY TẮC BẮT BUỘC: Chỉ lấy mã sản phẩm từ CONTENT bài viết/quảng cáo
+            # Không lấy mã từ tên ảnh, URL ảnh, tiêu đề bài viết, tin nhắn khách hàng hoặc tên hội thoại.
             from app.services.product_service import product_service
-            matched_product = await product_service.find_product_in_text(db, "", attachment_text)
-            if not matched_product:
-                matched_product = await product_service.find_product_in_text(db, message_text, "")
+            matched_product = None
 
+            # Bước 1: Kiểm tra CONTENT bài viết gắn trực tiếp ở tin nhắn hiện tại (nếu có)
+            cur_post_content = self._extract_post_content(
+                getattr(msg, "raw_payload", None),
+                f"[Quảng cáo/Đính kèm]: {attachment_text}" if attachment_text else "",
+            )
+            if cur_post_content:
+                matched_product = await product_service.find_product_in_text(db, "", cur_post_content)
+
+            # Bước 2: Tìm bài viết/quảng cáo gần nhất trong lịch sử hội thoại và đọc trực tiếp CONTENT của bài viết đó
             if not matched_product:
                 hist_stmt = (
                     select(Message.sender, Message.content, Message.raw_payload)
@@ -525,7 +594,6 @@ class ConversationService:
                     .limit(20)
                 )
                 hist_rows = (await db.execute(hist_stmt)).all()
-                # Pass 1a: Ưu tiên đọc từ bài quảng cáo thực sự (có [Quảng cáo/Đính kèm], ad_id, hoặc post_attachments)
                 for h_sender, h_content, h_raw in hist_rows:
                     is_ad_msg = (
                         (h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"))
@@ -533,35 +601,15 @@ class ConversationService:
                     )
                     if not is_ad_msg:
                         continue
-                    att_src = f"{h_content or ''}\n{h_raw or ''}".strip()
-                    if att_src:
-                        matched_product = await product_service.find_product_in_text(db, "", att_src)
+                    post_content = self._extract_post_content(h_raw, h_content or "")
+                    if post_content:
+                        matched_product = await product_service.find_product_in_text(db, "", post_content)
                         if matched_product:
                             break
-                # Pass 1b: Fallback đọc từ nội dung hoặc raw_payload (bỏ qua câu chào tự động của Page)
-                if not matched_product:
-                    for h_sender, h_content, h_raw in hist_rows:
-                        txt_low = (h_content or "").lower()
-                        if h_sender == MessageSender.STAFF and (
-                            "ຊ່ວຍຫຍັງ" in txt_low or "giúp gì" in txt_low
-                        ):
-                            continue
-                        fallback_src = f"{h_content or ''}\n{h_raw or ''}".strip()
-                        if fallback_src:
-                            matched_product = await product_service.find_product_in_text(db, "", fallback_src)
-                            if matched_product:
-                                break
-                # Pass 2: Tìm trong tin nhắn khách hàng
-                if not matched_product:
-                    for h_sender, h_content, _ in hist_rows:
-                        if h_sender == MessageSender.CUSTOMER and h_content:
-                            matched_product = await product_service.find_product_in_text(db, h_content, "")
-                            if matched_product:
-                                break
 
             product_code = matched_product.code if matched_product else None
             if matched_product:
-                logger.info(f"🏷️ Khớp mã sản phẩm {product_code} → {matched_product.name}")
+                logger.info(f"🏷️ Khớp mã sản phẩm từ CONTENT bài viết: {product_code} → {matched_product.name}")
 
             # 6c. Nếu khách gửi tin nhắn thoại (audio) → Speech-to-Text (Lào/Thái/Việt) + AI phân tích & trả lời tiếng Lào
             if self._is_audio_message(message_text, attachment_text, getattr(msg, "raw_payload", None)):
@@ -974,32 +1022,68 @@ class ConversationService:
         except Exception:
             pass
 
+    @staticmethod
+    def get_today_start_utc() -> datetime:
+        """Mốc 00:00:00 hôm nay theo giờ Lào/VN (UTC+7), quy đổi về UTC naive."""
+        from datetime import timedelta
+        tz_vn = timezone(timedelta(hours=7))
+        local_now = datetime.now(tz_vn)
+        local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+        return local_start.astimezone(timezone.utc).replace(tzinfo=None)
+
     async def get_stats(self, db: AsyncSession) -> dict:
-        """Lấy thống kê tổng quan cho dashboard"""
-        total_convs = (await db.execute(select(func.count(Conversation.id)))).scalar() or 0
-        ai_active = (await db.execute(
-            select(func.count(Conversation.id)).where(
-                Conversation.status == ConversationStatus.AI_ACTIVE
-            )
-        )).scalar() or 0
-        closed_orders = (await db.execute(
-            select(func.count(Conversation.id)).where(
-                Conversation.status == ConversationStatus.CLOSED_ORDER
-            )
-        )).scalar() or 0
-        escalated = (await db.execute(
-            select(func.count(Conversation.id)).where(
-                Conversation.status == ConversationStatus.ESCALATED
-            )
-        )).scalar() or 0
-        ai_messages = (await db.execute(
-            select(func.count(Message.id)).where(Message.sender == MessageSender.AI)
+        """Lấy thống kê tổng quan THEO NGÀY (tự động reset về 0 lúc 00:00 UTC+7 mỗi ngày)."""
+        from datetime import timedelta
+        from sqlalchemy import or_
+
+        today_start = self.get_today_start_utc()
+        today_conv_filter = or_(
+            Conversation.last_customer_message_at >= today_start,
+            Conversation.first_customer_message_at >= today_start,
+            Conversation.created_at >= today_start,
+        )
+
+        total_convs = (await db.execute(
+            select(func.count(Conversation.id)).where(today_conv_filter)
         )).scalar() or 0
 
-        conversion_rate = 0
+        ai_active = (await db.execute(
+            select(func.count(Conversation.id)).where(
+                today_conv_filter,
+                Conversation.status == ConversationStatus.AI_ACTIVE,
+            )
+        )).scalar() or 0
+
+        closed_convs_today = (await db.execute(
+            select(func.count(Conversation.id)).where(
+                today_conv_filter,
+                Conversation.status == ConversationStatus.CLOSED_ORDER,
+            )
+        )).scalar() or 0
+        orders_today = (await db.execute(
+            select(func.count(Order.id)).where(Order.created_at >= today_start)
+        )).scalar() or 0
+        closed_orders = max(closed_convs_today, orders_today)
+
+        escalated = (await db.execute(
+            select(func.count(Conversation.id)).where(
+                today_conv_filter,
+                Conversation.status == ConversationStatus.ESCALATED,
+            )
+        )).scalar() or 0
+
+        ai_messages = (await db.execute(
+            select(func.count(Message.id)).where(
+                Message.sender == MessageSender.AI,
+                Message.created_at >= today_start,
+            )
+        )).scalar() or 0
+
+        conversion_rate = 0.0
         if total_convs > 0:
             conversion_rate = round(closed_orders / total_convs * 100, 1)
 
+        local_date = datetime.now(timezone(timedelta(hours=7))).strftime("%d/%m/%Y")
         return {
             "total_conversations": total_convs,
             "ai_active": ai_active,
@@ -1007,6 +1091,7 @@ class ConversationService:
             "escalated": escalated,
             "ai_messages_sent": ai_messages,
             "conversion_rate": conversion_rate,
+            "stats_date": local_date,
         }
 
 
