@@ -933,3 +933,56 @@ async def test_voice_message_transcribes_and_replies_with_ad_product(db_session)
         assert mock_gen.await_args.kwargs["matched_product"].code == "V99"
         mock_send.assert_awaited_once_with("p_voice_1", "V99 ລາຄາ 180.000 ກີບເຈົ້າ ❤️")
         assert voice_msg.processed is True
+
+
+@pytest.mark.asyncio
+async def test_short_ad_title_echo_does_not_block_quick_reply_and_photos(db_session):
+    import json
+    from app.models.product import Product
+    from app.services.conversation_service import ConversationService
+
+    prod = Product(
+        code="T600",
+        name="Ang ten TV T600",
+        price=120000,
+        is_active=True,
+        auto_reply_template=json.dumps([
+            {"text": "T600 ລາຄາ 120.000 ກີບ + ສົ່ງຟຣີ", "photos": ["https://example.com/t600.jpg"]}
+        ]),
+    )
+    conv = Conversation(
+        pancake_conversation_id="p_t600_1",
+        page_id="p_1",
+        customer_name="T600 Customer",
+        status=ConversationStatus.AI_ACTIVE,
+    )
+    db_session.add_all([prod, conv])
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    now = datetime.utcnow()
+    # Short STAFF echo of ad title + photo (no price)
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="T600 !! ເສົາອາກາດໂທລະທັດ",
+        processed=True,
+        created_at=now - timedelta(seconds=10),
+    ))
+    cust_msg = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="ໃນລາວມີຂາຍຢູ່ໃສ",
+        processed=False,
+        created_at=now,
+    )
+    db_session.add(cust_msg)
+    await db_session.commit()
+    await db_session.refresh(cust_msg)
+
+    cs = ConversationService()
+    with patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
+        await cs._reply_to_customer_message(db_session, conv, cust_msg, cust_msg.content)
+        mock_send.assert_awaited_once()
+        assert "T600" in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/t600.jpg"]

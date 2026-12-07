@@ -538,7 +538,7 @@ class ConversationService:
                         matched_product = await product_service.find_product_in_text(db, "", att_src)
                         if matched_product:
                             break
-                # Pass 1b: Fallback đọc từ raw_payload (bỏ qua câu chào tự động của Page)
+                # Pass 1b: Fallback đọc từ nội dung hoặc raw_payload (bỏ qua câu chào tự động của Page)
                 if not matched_product:
                     for h_sender, h_content, h_raw in hist_rows:
                         txt_low = (h_content or "").lower()
@@ -546,8 +546,9 @@ class ConversationService:
                             "ຊ່ວຍຫຍັງ" in txt_low or "giúp gì" in txt_low
                         ):
                             continue
-                        if h_raw:
-                            matched_product = await product_service.find_product_in_text(db, "", h_raw)
+                        fallback_src = f"{h_content or ''}\n{h_raw or ''}".strip()
+                        if fallback_src:
+                            matched_product = await product_service.find_product_in_text(db, "", fallback_src)
                             if matched_product:
                                 break
                 # Pass 2: Tìm trong tin nhắn khách hàng
@@ -863,8 +864,8 @@ class ConversationService:
                 or "giúp gì" in low
             ):
                 continue
-            has_price_or_code = has_price_or_tag or bool(code_upper and code_upper in text.upper())
-            if len(text) >= 120 or "\n" in text or has_price_or_code:
+            # Chỉ tính là sale đã gửi mẫu nhanh nếu có GIÁ / mã HV0 hoặc là mô tả sản phẩm dài (>= 120 ký tự, không phải tin chào Page)
+            if has_price_or_tag or len(text) >= 120:
                 return True
         return False
 
