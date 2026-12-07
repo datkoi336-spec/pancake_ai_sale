@@ -1,9 +1,9 @@
 {
-  "version": "1.1.1",
-  "released_at": "2026-12-07T02:44:58.221518+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.1/pancake_ai_sale-v1.1.1.zip",
-  "sha256": "cdf108d57115637d9999fafb54eccf52c1527586be96bc13b116f81394b4255d",
-  "signature": "frL2CvCnefeGw3djD-t5m3O71DSA3Qnvw8xBFFtP4yFY-vPDc0v5qcf1DZ8PZqnGu2tBcACeEmVp-O6Y4dg1Dw",
-  "changelog": "Toi uu token AI, khoa dung SP quang cao, sua voice reply, sua chao Page co /maSP va launcher",
+  "version": "1.1.2",
+  "released_at": "2026-12-07T05:11:43.038884+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.2/pancake_ai_sale-v1.1.2.zip",
+  "sha256": "86933e6b6ce3c69f0bc0ff136e4d90cd551201ddaa6f64014d9a99cf3f80aa2a",
+  "signature": "h2jmMk0Q8dpmVN_OWfgoSgtlNLUvB6RABZLThPxoe5a4lSOxq-1DQt-GZpxIf_aKMXiF7ofOuKvAccfem9niAw",
+  "changelog": "Sua nhan dien ma SP tu tieu de quang cao ngan (T600) de luon gui mau tra loi nhanh kem anh",
   "min_updater_version": "1.0.0"
 }
