@@ -576,13 +576,13 @@ class ConversationService:
                 if transcript:
                     logger.info(f"🎙️ STT ghi âm ({pancake_conversation_id}): {transcript[:120]}")
                     msg.content = f"[Ghi âm]: {transcript}"
-                    reply_text, is_escalate, is_order_confirmed, order_data = await ai_engine.generate_reply(
+                    ai_res = await ai_engine.generate_reply(
                         db=db,
                         conversation=conv,
-                        latest_customer_message=transcript,
-                        language=lang,
+                        new_message=transcript,
                         matched_product=matched_product,
                     )
+                    reply_text = ai_res.get("reply") or ""
                     audio_reply = reply_text or (
                         "ຂໍໂທດເຈົ້າ ນ້ອງຟັງສຽງບໍ່ຄ່ອຍຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍສົ່ງຂໍ້ຄວາມສຽງໃໝ່ ຫຼື ພິມເປັນຂໍ້ຄວາມໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
                     )
@@ -850,12 +850,12 @@ class ConversationService:
                 or "ຕອບກັບໂຄສະນາ" in low
             ):
                 continue
-            has_price_or_code = bool(
+            has_price_or_tag = bool(
                 re.search(r'\d+[.,]000|ກີບ|\bkip\b', text, re.IGNORECASE)
                 or "HV0" in text.upper()
-                or (code_upper and code_upper in text.upper())
             )
-            if not has_price_or_code and (
+            # Tin chào tự động của Page (kể cả có gắn /cg352 hay DMT53 ở cuối) không phải câu trả lời nhanh của sale
+            if not has_price_or_tag and (
                 "dmt53" in low
                 or "ສະແດງຄວາມຍິນດີ" in low
                 or "ລູກຄ້າໂຊກດີ" in low
@@ -863,6 +863,7 @@ class ConversationService:
                 or "giúp gì" in low
             ):
                 continue
+            has_price_or_code = has_price_or_tag or bool(code_upper and code_upper in text.upper())
             if len(text) >= 120 or "\n" in text or has_price_or_code:
                 return True
         return False

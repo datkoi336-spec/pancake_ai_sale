@@ -44,6 +44,14 @@ def main():
     if not int_ok:
         raise RuntimeError(f"Code integrity check failed: {int_msg}")
 
+    # Nếu server đã chạy sẵn trên cổng 8000 thì không khởi động trùng
+    try:
+        r = httpx.get(HEALTH_URL, timeout=1.0)
+        if r.status_code == 200:
+            return 0
+    except Exception:
+        pass
+
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     server = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"],
@@ -71,8 +79,13 @@ def main():
 
         cmd = _find_app_browser()
         if cmd:
+            t0 = time.monotonic()
             app_proc = subprocess.Popen(cmd)
             app_proc.wait()
+            # Nếu Edge/Chrome đã mở sẵn profile, tiến trình mới sẽ bàn giao tab rồi thoát ngay (< 3s)
+            # Khi đó KHÔNG được tắt server (nếu tắt sẽ làm cửa sổ 127.0.0.1 bị trắng trơn).
+            if (time.monotonic() - t0) < 3.0:
+                return server.wait()
             server.terminate()
             try:
                 server.wait(timeout=5)

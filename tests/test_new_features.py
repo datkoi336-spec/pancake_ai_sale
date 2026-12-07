@@ -596,19 +596,21 @@ async def test_ai_token_optimizations_and_quality(db_session):
     from sqlalchemy.orm import selectinload
     p1 = (await db_session.execute(select(Product).options(selectinload(Product.variants)).where(Product.code == "SP01"))).scalar_one()
 
-    # 2. Pure thank-you uses 0 AI calls
+    # 2. Pure thank-you & pure greeting use 0 AI calls
     with patch.object(ai_settings, "OPENAI_API_KEY", "KEY_TEST"), patch.object(
         eng, "_chat_with_fallback", new=AsyncMock()
     ) as mock_chat:
         res_ack = await eng.generate_reply(db_session, conv, "ຂອບໃຈ")
         assert "ຂອບໃຈ" in res_ack["reply"]
+        res_greet = await eng.generate_reply(db_session, conv, "ສະບາຍດີ")
+        assert "ສະບາຍດີ" in res_greet["reply"]
         mock_chat.assert_not_awaited()
 
-    # 3. Matched product skips unrelated products + 30s reply cache prevents duplicate API calls
-    captured_sys = []
+    # 3. Matched product skips unrelated products + static prompt prefix for caching + 30s reply cache
+    captured_msgs = []
 
     async def fake_chat(messages, max_tokens=0, temperature=0.0):
-        captured_sys.append(messages[0]["content"])
+        captured_msgs.append((messages, max_tokens))
         return "ລາຄາ 150.000 ກີບເຈົ້າ", "gemini"
 
     with patch.object(ai_settings, "OPENAI_API_KEY", "KEY_TEST"), patch.object(
@@ -618,8 +620,11 @@ async def test_ai_token_optimizations_and_quality(db_session):
         r2 = await eng.generate_reply(db_session, conv, "ລາຄາເທົ່າໃດ?", matched_product=p1)
         assert r1["reply"] == r2["reply"]
         assert mock_chat.await_count == 1
-        assert "SP01" in captured_sys[0]
-        assert "SP02" not in captured_sys[0]
+        msgs0, max_tok0 = captured_msgs[0]
+        assert msgs0[0]["content"] == SYSTEM_PROMPT_LAO
+        assert "SP01" in msgs0[1]["content"]
+        assert "SP02" not in msgs0[1]["content"]
+        assert max_tok0 <= 220
 
 
 @pytest.mark.asyncio
@@ -819,3 +824,112 @@ async def test_ai_echo_does_not_lock_staff_control(db_session):
     can_send_after, reason = await staff_control.can_ai_send(db_session, "p_echo_1")
     assert can_send_after is False
     assert "Nhân viên đang hoạt động" in reason
+
+
+@pytest.mark.asyncio
+async def test_page_greeting_ending_with_product_code_still_sends_quick_reply(db_session):
+    import json
+    from app.models.product import Product
+    from app.services.conversation_service import ConversationService
+
+    prod = Product(
+        code="CG352",
+        name="May ban dinh CG352",
+        price=250000,
+        is_active=True,
+        auto_reply_template=json.dumps([
+            {"text": "CG352 ລາຄາ 250.000 ກີບ + ສົ່ງຟຣີ", "photos": ["https://example.com/cg352.jpg"]}
+        ]),
+    )
+    conv = Conversation(
+        pancake_conversation_id="p_cg352_1",
+        page_id="p_1",
+        customer_name="Hundred Lila",
+        status=ConversationStatus.AI_ACTIVE,
+    )
+    db_session.add_all([prod, conv])
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    now = datetime.utcnow()
+    # Page welcome greeting ending with /cg352 (no price)
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="🎉 ສະແດງຄວາມຍິນດີກັບທ່ານ Hundred Lila !! ທີ່ເປັນ 1 ໃນ 99 ລູກຄ້າໂຊກດີ ຮັບສ່ວນຫຼຸດສູງສຸດ 50%\n📞 ກະລຸນາຝາກ:\n📱 ເບີໂທຕິດຕໍ່\n🏡 ທີ່ຢູ່\n❤️/cg352",
+        processed=True,
+        created_at=now - timedelta(seconds=10),
+    ))
+    cust_msg = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="ສັ່ງຊື້ດຽວນີ້ ແລະ ຮັບສ່ວນຫຼຸດ 50%! cg352",
+        processed=False,
+        created_at=now,
+    )
+    db_session.add(cust_msg)
+    await db_session.commit()
+    await db_session.refresh(cust_msg)
+
+    cs = ConversationService()
+    with patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send:
+        await cs._reply_to_customer_message(db_session, conv, cust_msg, cust_msg.content)
+        mock_send.assert_awaited_once()
+        assert "CG352" in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/cg352.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_voice_message_transcribes_and_replies_with_ad_product(db_session):
+    import json
+    from app.models.product import Product
+    from app.services.conversation_service import ConversationService
+
+    prod = Product(code="V99", name="Ao khoac V99", price=180000, is_active=True)
+    conv = Conversation(
+        pancake_conversation_id="p_voice_1",
+        page_id="p_1",
+        customer_name="Voice Customer",
+        status=ConversationStatus.AI_ACTIVE,
+    )
+    db_session.add_all([prod, conv])
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    now = datetime.utcnow()
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="[Quảng cáo/Đính kèm]: V99 Ao khoac",
+        raw_payload=json.dumps({"ad_id": "123", "attachments": []}),
+        processed=True,
+        created_at=now - timedelta(seconds=10),
+    ))
+    voice_msg = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="[Quảng cáo/Đính kèm]: audioclip-1.mp4\n[Ghi âm]",
+        raw_payload=json.dumps({
+            "message": {
+                "attachments": [{"type": "audio", "file_url": "https://cdn.fbsbx.com/audioclip-1.mp4"}]
+            }
+        }),
+        processed=False,
+        created_at=now,
+    )
+    db_session.add(voice_msg)
+    await db_session.commit()
+    await db_session.refresh(voice_msg)
+
+    cs = ConversationService()
+    with (
+        patch("app.services.conversation_service.ai_engine.transcribe_audio", new=AsyncMock(return_value="ລາຄາເທົ່າໃດເຈົ້າ?")),
+        patch("app.services.conversation_service.ai_engine.generate_reply", new=AsyncMock(return_value={"reply": "V99 ລາຄາ 180.000 ກີບເຈົ້າ ❤️"})) as mock_gen,
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send,
+    ):
+        await cs._reply_to_customer_message(db_session, conv, voice_msg, voice_msg.content, "[Ghi âm]")
+        mock_gen.assert_awaited_once()
+        assert mock_gen.await_args.kwargs["new_message"] == "ລາຄາເທົ່າໃດເຈົ້າ?"
+        assert mock_gen.await_args.kwargs["matched_product"].code == "V99"
+        mock_send.assert_awaited_once_with("p_voice_1", "V99 ລາຄາ 180.000 ກີບເຈົ້າ ❤️")
+        assert voice_msg.processed is True

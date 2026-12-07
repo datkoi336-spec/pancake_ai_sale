@@ -351,10 +351,10 @@ class FollowupService:
                 select(Message.sender, Message.content)
                 .where(Message.conversation_id == conv.id)
                 .order_by(Message.created_at.desc())
-                .limit(8)
+                .limit(4)
             )
             rows = list(reversed((await db.execute(stmt)).all()))
-            transcript = "\n".join(f"{s}: {c}" for s, c in rows if c)
+            transcript = "\n".join(f"{s}: {c[:140]}" for s, c in rows if c)
             prompt = (
                 f"Hội thoại gần đây:\n{transcript}\n\n"
                 f"Hệ thống định gửi tin nhắn Follow-up mốc {stage}. "

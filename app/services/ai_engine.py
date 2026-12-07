@@ -354,32 +354,39 @@ class AIEngine:
         return False
 
     async def _build_product_context(self, db: AsyncSession, query: str = "") -> str:
-        """Lấy thông tin sản phẩm làm context cho AI (có cache 60s để giảm query & token)."""
+        """Lấy danh mục sản phẩm gọn nhẹ (cache 60s): chi tiết tối đa 3 SP khớp từ khóa, còn lại 1 dòng/SP."""
         import time
         now_ts = time.monotonic()
-        cached_ts, cached_txt = self._product_ctx_cache
-        if cached_txt and (now_ts - cached_ts) < 60.0:
-            return cached_txt
+        cached_ts, cached_products = getattr(self, "_products_obj_cache", (0.0, None))
+        if cached_products is None or (now_ts - cached_ts) >= 60.0:
+            from sqlalchemy.orm import selectinload
+            stmt = (
+                select(Product)
+                .options(selectinload(Product.variants))
+                .where(Product.is_active == True)
+                .limit(20)
+            )
+            result = await db.execute(stmt)
+            cached_products = result.scalars().all()
+            self._products_obj_cache = (now_ts, cached_products)
 
-        from sqlalchemy.orm import selectinload
-        stmt = (
-            select(Product)
-            .options(selectinload(Product.variants))
-            .where(Product.is_active == True)
-            .limit(15)
-        )
-        result = await db.execute(stmt)
-        products = result.scalars().all()
-
-        if not products:
+        if not cached_products:
             return "⚠️ Chưa có dữ liệu sản phẩm."
 
+        q_low = (query or "").lower().strip()
+        q_tokens = [t for t in re.split(r"\s+", q_low) if len(t) >= 2]
+        detailed_count = 0
         lines = ["=== SẢN PHẨM ==="]
-        for p in products:
-            lines.append(p.to_knowledge_text())
-        txt = "\n".join(lines)
-        self._product_ctx_cache = (now_ts, txt)
-        return txt
+        for p in cached_products:
+            hay = f"{p.code or ''} {p.name or ''} {p.description or ''}".lower()
+            is_match = bool(q_tokens and any(t in hay for t in q_tokens))
+            if is_match and detailed_count < 3:
+                lines.append(p.to_knowledge_text())
+                detailed_count += 1
+            else:
+                code_part = f"[{p.code}] " if p.code else ""
+                lines.append(f"- {code_part}{p.name}: {p.price:,.0f} VNĐ")
+        return "\n".join(lines)
 
     @staticmethod
     def _compress_message_text(text: str, max_len: int = 260) -> str:
@@ -407,9 +414,18 @@ class AIEngine:
         messages = list(reversed(result.scalars().all()))
 
         history = []
+        noise_phrases = (
+            "bạn đang phản hồi bình luận của người dùng",
+            "đã trả lời một quảng cáo",
+            "replied to an ad",
+            "ຕອບກັບໂຄສະນາ",
+        )
         for msg in messages:
             content = msg.content or ""
-            if "Bạn đang phản hồi bình luận của người dùng" in content:
+            low_c = content.lower()
+            if any(np in low_c for np in noise_phrases):
+                continue
+            if content.strip() == "[Quảng cáo/Đính kèm]: [Hình ảnh]":
                 continue
             if msg.sender == MessageSender.CUSTOMER:
                 extra_att = ""
@@ -425,9 +441,10 @@ class AIEngine:
                             extra_att = f"\n[ສິນຄ້າ: {' | '.join(att_names[:2])}]"
                     except Exception:
                         pass
-                history.append({"role": "user", "content": self._compress_message_text(content, 400) + extra_att})
+                history.append({"role": "user", "content": self._compress_message_text(content, 320) + extra_att})
             elif msg.sender in (MessageSender.AI, MessageSender.STAFF):
-                history.append({"role": "assistant", "content": self._compress_message_text(content, 260)})
+                max_len = 320 if content.startswith("[Quảng cáo/Đính kèm]:") else 200
+                history.append({"role": "assistant", "content": self._compress_message_text(content, max_len)})
         return history
 
     def _build_customer_context(
@@ -447,10 +464,39 @@ class AIEngine:
         if matched_product:
             parts.append(f"SP quan tâm: {matched_product.code} ({matched_product.name})")
         if history:
+            ad_texts = [
+                h["content"] for h in history
+                if (h.get("content") or "").startswith("[Quảng cáo/Đính kèm]:")
+                and "[Hình ảnh]" not in h["content"]
+            ]
+            if not matched_product and ad_texts:
+                parts.append(f"SP quảng cáo khách bấm vào: {ad_texts[-1][:280]}")
+            shop_texts = [h["content"] for h in history if h.get("role") == "assistant" and h.get("content")]
+            quoted_prices = re.findall(r"\d[\d.,]*\s*(?:ກີບ|kip|vnđ|đ)", " ".join(shop_texts), re.IGNORECASE)
+            if quoted_prices:
+                parts.append(f"Giá đã báo: {', '.join(dict.fromkeys(quoted_prices[:3]))}")
             user_texts = [h["content"] for h in history if h.get("role") == "user" and h.get("content")]
             if user_texts:
                 parts.append(f"Ý khách gần đây: {' | '.join(t[:80] for t in user_texts[-2:])}")
         return "\n".join(parts) if parts else ""
+
+    @staticmethod
+    def _simple_greeting_reply(
+        text: str, lang: Language, matched_product: Optional[Product], history: list[dict]
+    ) -> Optional[str]:
+        """Trả lời mẫu cho lời chào đơn thuần khi chưa có ngữ cảnh sản phẩm (0 token AI)."""
+        if matched_product is not None or history:
+            return None
+        t = re.sub(r"[\s\.\!\?🙏❤️👍]+", " ", (text or "").strip().lower()).strip()
+        greetings = {
+            "ສະບາຍດີ", "ສະບາຍດີເຈົ້າ", "ສະບາຍດີນ້ອງ", "sabaidee", "sabai dee",
+            "hello", "hi", "xin chao", "xin chào", "chao shop", "chào shop",
+        }
+        if t in greetings:
+            if lang == Language.LAO:
+                return "ສະບາຍດີເຈົ້າ 🙏 ລູກຄ້າສົນໃຈສິນຄ້າໂຕໃດ ຫຼື ສົ່ງລະຫັດ/ຮູບພາບສິນຄ້າມາໃຫ້ນ້ອງແດ່ເດີເຈົ້າ ❤️"
+            return "Dạ chào anh/chị ạ 🙏 Anh/chị đang quan tâm sản phẩm nào hoặc gửi mã/ảnh sản phẩm cho em nhé ❤️"
+        return None
 
     @staticmethod
     def _simple_ack_reply(text: str, lang: Language) -> Optional[str]:
@@ -536,22 +582,42 @@ class AIEngine:
 
         # Lịch sử hội thoại gọn + bộ nhớ trạng thái khách
         history = await self._build_conversation_history(db, conversation)
+
+        # Lời chào đơn thuần khi chưa có SP/lịch sử → trả lời mẫu (0 token)
+        greet = self._simple_greeting_reply(new_message, lang, matched_product, history)
+        if greet:
+            return {
+                "reply": greet,
+                "language": lang,
+                "is_escalate": False,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }
+
         customer_ctx = self._build_customer_context(conversation, history=history, matched_product=matched_product)
 
-        full_system = system_prompt
+        # Giữ SYSTEM_PROMPT cố định ở đầu để tận dụng Prompt Caching của Gemini/OpenAI
+        context_blocks = []
         if matched_product:
-            full_system += (
-                f"\n\n=== SẢN PHẨM KHÁCH ĐANG QUAN TÂM (MÃ: {matched_product.code}) ===\n"
-                f"{matched_product.to_knowledge_text()}"
+            context_blocks.append(
+                f"=== SẢN PHẨM KHÁCH ĐANG QUAN TÂM (MÃ: {matched_product.code}) ===\n"
+                f"{matched_product.to_knowledge_text()}\n"
+                f"(BẮT BUỘC tư vấn đúng sản phẩm và giá này, không nhầm sang sản phẩm khác!)"
             )
         else:
-            product_ctx = await self._build_product_context(db, new_message)
-            full_system += f"\n\n{product_ctx}"
+            ad_hint = " ".join(
+                h["content"] for h in history
+                if (h.get("content") or "").startswith("[Quảng cáo/Đính kèm]:")
+            )
+            product_ctx = await self._build_product_context(db, f"{new_message} {ad_hint}".strip())
+            context_blocks.append(product_ctx)
         if customer_ctx:
-            full_system += f"\n\n=== TRẠNG THÁI KHÁCH ===\n{customer_ctx}"
+            context_blocks.append(f"=== TRẠNG THÁI KHÁCH ===\n{customer_ctx}")
 
-        # Gọi OpenAI
-        messages = [{"role": "system", "content": full_system}]
+        # Gọi OpenAI (giữ static system_prompt làm message[0] cho Prompt Cache)
+        messages = [{"role": "system", "content": system_prompt}]
+        if context_blocks:
+            messages.append({"role": "system", "content": "\n\n".join(context_blocks)})
         messages.extend(history)
         messages.append({"role": "user", "content": new_message})
 
@@ -559,7 +625,7 @@ class AIEngine:
         try:
             reply_text, _ = await self._chat_with_fallback(
                 messages=messages,
-                max_tokens=settings.OPENAI_MAX_TOKENS,
+                max_tokens=min(settings.OPENAI_MAX_TOKENS, 220),
                 temperature=settings.OPENAI_TEMPERATURE,
             )
         except Exception as e:
