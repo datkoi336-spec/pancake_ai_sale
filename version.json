@@ -1,9 +1,9 @@
 {
-  "version": "1.1.0",
-  "released_at": "2026-12-06T01:57:15.774182+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.0/pancake_ai_sale-v1.1.0.zip",
-  "sha256": "f4c63f1efa44670b7f4072500cdf287f72026d8c654f80c4965cea527d2a4723",
-  "signature": "lLPmCI8IWeLF4kIVrRIynZWMe1ZIRiB1v4Ax6fNo74w8LGfzpIkKura9JljZ-nAZYDALVV8ukNUchW7J7p-CCw",
-  "changelog": "Chong nhan nham echo AI la nhan vien, sua update_now.bat chay updater.pyc, nhan dien khach moi",
+  "version": "1.1.1",
+  "released_at": "2026-12-07T02:44:58.221518+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.1/pancake_ai_sale-v1.1.1.zip",
+  "sha256": "cdf108d57115637d9999fafb54eccf52c1527586be96bc13b116f81394b4255d",
+  "signature": "frL2CvCnefeGw3djD-t5m3O71DSA3Qnvw8xBFFtP4yFY-vPDc0v5qcf1DZ8PZqnGu2tBcACeEmVp-O6Y4dg1Dw",
+  "changelog": "Toi uu token AI, khoa dung SP quang cao, sua voice reply, sua chao Page co /maSP va launcher",
   "min_updater_version": "1.0.0"
 }
