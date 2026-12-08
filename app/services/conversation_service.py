@@ -371,6 +371,13 @@ class ConversationService:
                 continue
 
             if kind == "image":
+                # Bỏ qua sticker (VD: icon 👍 Like xanh của Facebook) để không gửi nhầm vào AI Vision phân tích sản phẩm
+                if (
+                    "sticker" in t
+                    or att.get("sticker_id")
+                    or (isinstance(att.get("payload"), dict) and att["payload"].get("sticker_id"))
+                ):
+                    continue
                 if t in ("image", "photo") or mt.startswith("image/") or any(
                     ext in url.lower() for ext in (".jpg", ".jpeg", ".png", ".webp")
                 ):
@@ -428,6 +435,125 @@ class ConversationService:
             ]
             return "\n".join(clean_lines)
         return ""
+
+    async def maybe_send_private_reply_quick_reply(
+        self,
+        db: AsyncSession,
+        conv: Conversation,
+    ) -> bool:
+        """
+        Xử lý hội thoại INBOX được mở tự động từ bình luận bài viết (Private Reply):
+        VD: "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình"
+            + Card bài viết có CONTENT chứa mã sản phẩm (VD: DMT43/...)
+            + Tin chào ngắn "ສະບາຍດີ <Tên khách>"
+        Khi AI chưa gửi tin nào và nhân viên chưa gửi câu trả lời nhanh → tự động gửi ngay
+        Câu trả lời nhanh + ảnh sản phẩm đúng mã trong CONTENT bài viết!
+        """
+        if not settings.AI_ENABLED_GLOBAL or not conv.ai_enabled or conv.last_ai_message_at is not None:
+            return False
+
+        lock = get_conversation_lock(conv.pancake_conversation_id)
+        async with lock:
+            await db.refresh(conv)
+            if not conv.ai_enabled or conv.last_ai_message_at is not None:
+                return False
+
+            rows = (
+                await db.execute(
+                    select(Message.sender, Message.content, Message.raw_payload)
+                    .where(Message.conversation_id == conv.id)
+                    .order_by(Message.created_at.desc(), Message.id.desc())
+                    .limit(15)
+                )
+            ).all()
+            if not rows:
+                return False
+
+            # Phải là hội thoại Private Reply từ bình luận bài viết và chưa có tin AI nào
+            has_private_reply_marker = False
+            for sender, content, raw_p in rows:
+                if sender == MessageSender.AI:
+                    return False
+                low_c = (content or "").lower()
+                if "bạn đang phản hồi bình luận của người dùng" in low_c:
+                    has_private_reply_marker = True
+                if raw_p and '"comment"' in raw_p.lower():
+                    has_private_reply_marker = True
+            if not has_private_reply_marker:
+                return False
+
+            # Tìm mã sản phẩm CHỈ từ CONTENT bài viết đính kèm
+            from app.services.product_service import product_service
+            matched_product = None
+            for _, h_content, h_raw in rows:
+                post_content = self._extract_post_content(h_raw, h_content or "")
+                if post_content:
+                    matched_product = await product_service.find_product_in_text(db, "", post_content)
+                    if matched_product:
+                        break
+            if not matched_product or not matched_product.auto_reply_template:
+                return False
+
+            # Nếu nhân viên đã gửi câu trả lời nhanh / báo giá rồi thì không gửi trùng
+            if await self._staff_already_sent_quick_reply(db, conv.id, matched_product.code):
+                return False
+
+            try:
+                raw_tpl = matched_product.auto_reply_template.strip()
+                steps = json.loads(raw_tpl) if raw_tpl.startswith("[") else [{"text": raw_tpl, "photos": []}]
+                cust_name = conv.customer_name or ""
+                sent_texts = []
+                sent_has_photos = False
+                for step in steps:
+                    s_text = (step.get("text") or "").replace("#{FULL_NAME}", cust_name).strip()
+                    s_photos = step.get("photos") or []
+                    if not s_text and not s_photos:
+                        continue
+                    if s_photos:
+                        sent_has_photos = True
+                    await pancake_inbox.send_message(
+                        conv.pancake_conversation_id, s_text, content_urls=s_photos or None
+                    )
+                    if s_text:
+                        sent_texts.append(s_text)
+
+                await staff_control.record_ai_sent(
+                    conv.pancake_conversation_id, sent_texts=sent_texts, has_photos=sent_has_photos
+                )
+                await self.save_message(
+                    db, conv, MessageSender.AI, "\n\n".join(sent_texts) or "[Đã gửi ảnh sản phẩm]"
+                )
+                conv.last_ai_message_at = datetime.utcnow()
+                conv.detected_language = Language.LAO
+                await db.commit()
+                logger.info(
+                    f"⚡ Private Reply INBOX ({conv.pancake_conversation_id}): đã gửi {len(steps)} tin tự động + ảnh theo mã {matched_product.code}"
+                )
+                return True
+            except PancakeAPIError as e:
+                await self._log(db, "error", f"Gửi mẫu Private Reply mã {matched_product.code} thất bại: {e}", conv.pancake_conversation_id)
+                return False
+
+    async def _did_staff_intervene_meanwhile(
+        self, db: AsyncSession, conv: Conversation, msg: Message
+    ) -> bool:
+        """Kiểm tra ngay trước khi gửi: nếu nhân viên đã vào chat trong lúc AI đang xử lý thì hủy gửi ngay."""
+        await db.refresh(conv)
+        if not conv.ai_enabled:
+            return True
+        if conv.last_staff_message_at and msg.created_at and conv.last_staff_message_at > msg.created_at:
+            return True
+        latest_sender = (
+            await db.execute(
+                select(Message.sender)
+                .where(Message.conversation_id == conv.id)
+                .order_by(Message.created_at.desc(), Message.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest_sender == MessageSender.STAFF:
+            return True
+        return False
 
     async def _reply_to_customer_message(
         self,
@@ -651,24 +777,104 @@ class ConversationService:
                     await self._log(db, "error", f"Gửi tin trả lời audio thất bại: {e}", pancake_conversation_id)
                 return
 
-            # 6c-1. Nếu khách gửi hình ảnh → Vision + OCR nhận diện sản phẩm/chữ & trả lời bằng tiếng Lào
+            # 6c-1. Nếu khách gửi hình ảnh → Vision + OCR nhận diện phiếu gửi hàng (SĐT+địa chỉ) / SĐT / sản phẩm
             customer_image_urls = self._extract_attachment_urls(getattr(msg, "raw_payload", None), "image")
             if customer_image_urls:
                 lang = Language.LAO if settings.FORCE_LAO_ONLY else ai_engine.detect_language(message_text)
                 conv.detected_language = lang
-                vision_reply = await ai_engine.analyze_customer_image(
+                vision_reply = (await ai_engine.analyze_customer_image(
                     db=db,
                     conversation=conv,
                     image_urls=customer_image_urls,
                     customer_question=message_text or "",
-                )
+                ) or "").strip()
+
+                # TH1: Ảnh phiếu gửi hàng / hóa đơn nhà xe / giấy ghi có đủ SĐT + địa chỉ → chốt đơn im lặng ngay!
+                if "[ORDER_IMAGE_INFO]" in vision_reply:
+                    m_p = re.search(r"phone=([^|\n]+)", vision_reply)
+                    m_a = re.search(r"address=([^\n]+)", vision_reply)
+                    ext_phone = (m_p.group(1).strip() if m_p else "")
+                    ext_addr = (m_a.group(1).strip() if m_a else "")
+                    if not ext_phone and ai_engine.has_real_phone(vision_reply):
+                        mp2 = re.search(ai_engine.REAL_PHONE_PATTERN, vision_reply)
+                        if mp2:
+                            ext_phone = mp2.group(0).strip()
+                    if ext_phone:
+                        conv.customer_phone = ext_phone
+                    if ext_addr:
+                        conv.customer_address = ext_addr[:400]
+                    await self._handle_order_confirmed(
+                        db,
+                        conv,
+                        {
+                            "customer_name": conv.customer_name or "Khách hàng",
+                            "customer_phone": conv.customer_phone or ext_phone,
+                            "customer_address": conv.customer_address or ext_addr,
+                            "items": [],
+                            "total_amount": 0,
+                            "shipping_fee": 0,
+                        },
+                        lang,
+                        product_code=product_code,
+                    )
+                    msg.processed = True
+                    await db.commit()
+                    logger.info(f"🛑 Khách gửi ảnh phiếu/SĐT+địa chỉ ở {pancake_conversation_id} → chốt đơn im lặng cho sale lên đơn")
+                    return
+
+                # TH2: Ảnh chỉ chứa SĐT (chưa có địa chỉ trên ảnh)
+                if "[PHONE_IMAGE_INFO]" in vision_reply:
+                    m_p = re.search(r"phone=([^\n|]+)", vision_reply)
+                    ext_phone = (m_p.group(1).strip() if m_p else "")
+                    if ext_phone:
+                        conv.customer_phone = ext_phone
+                    if conv.customer_address or ai_engine.has_address_without_phone(cust_msgs):
+                        await self._handle_order_confirmed(
+                            db,
+                            conv,
+                            {
+                                "customer_name": conv.customer_name or "Khách hàng",
+                                "customer_phone": conv.customer_phone,
+                                "customer_address": conv.customer_address or "",
+                                "items": [],
+                                "total_amount": 0,
+                                "shipping_fee": 0,
+                            },
+                            lang,
+                            product_code=product_code,
+                        )
+                        msg.processed = True
+                        await db.commit()
+                        logger.info(f"🛑 Khách gửi ảnh SĐT (đã có địa chỉ) ở {pancake_conversation_id} → chốt đơn im lặng")
+                        return
+                    vision_reply = (
+                        f"ຂອບໃຈຫຼາຍໆເດີ້ເຈົ້າ 🙏 ນ້ອງໄດ້ຮັບເບີໂທ {ext_phone} ແລ້ວເຈົ້າ. "
+                        "ລົບກວນລູກຄ້າແຈ້ງທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ໃຫ້ນ້ອງແດ່ເດີເຈົ້າ ❤️"
+                    )
+
+                # TH3: Ảnh mờ / không rõ / Vision timeout → chuyển nhân viên IM LẶNG (không nhắn báo ảnh mờ hay hỏi mã SP)
+                if not vision_reply or "[ESCALATE]" in vision_reply:
+                    await staff_control.escalate_to_staff(
+                        db, pancake_conversation_id, "Khách gửi ảnh cần nhân viên kiểm tra"
+                    )
+                    msg.processed = True
+                    await db.commit()
+                    logger.info(f"🤫 Ảnh không rõ/timeout ở {pancake_conversation_id} → chuyển nhân viên im lặng")
+                    return
+
+                if await self._did_staff_intervene_meanwhile(db, conv, msg):
+                    msg.processed = True
+                    await db.commit()
+                    logger.info(f"🛑 Nhân viên đã vào chat ở {pancake_conversation_id} → hủy gửi tin ảnh AI")
+                    return
+
                 if not conv.customer_phone and ai_engine.has_real_phone(vision_reply):
                     m_phone = re.search(ai_engine.REAL_PHONE_PATTERN, vision_reply)
                     if m_phone:
                         conv.customer_phone = m_phone.group(0).strip()
                 try:
                     await pancake_inbox.send_message(pancake_conversation_id, vision_reply)
-                    await staff_control.record_ai_sent(pancake_conversation_id)
+                    await staff_control.record_ai_sent(pancake_conversation_id, sent_texts=[vision_reply])
                     await self.save_message(db, conv, MessageSender.AI, vision_reply)
                     msg.processed = True
                     await db.commit()
@@ -819,6 +1025,11 @@ class ConversationService:
                     f"🛑 Đã có đủ thông tin chốt đơn cho {pancake_conversation_id} → không nhắn thêm để sale tự lên đơn"
                 )
             elif reply_text:
+                if await self._did_staff_intervene_meanwhile(db, conv, msg):
+                    msg.processed = True
+                    await db.commit()
+                    logger.info(f"🛑 Nhân viên đã vào chat ở {pancake_conversation_id} → hủy gửi tin AI")
+                    return
                 try:
                     ai_photos = None
                     if (

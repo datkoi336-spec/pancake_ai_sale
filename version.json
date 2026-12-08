@@ -1,9 +1,9 @@
 {
-  "version": "1.1.5",
-  "released_at": "2026-12-08T10:11:53.784478+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.5/pancake_ai_sale-v1.1.5.zip",
-  "sha256": "dd69d1589b7ca0790e50a96fc592734abbb2a8633c46164c69ad73f0135f70f6",
-  "signature": "9AJYbgJWOXr_d3qv7YiPjNZp51aSvP8H5u7394tG1tehfy7mxMaqwX2LluCbY9xctUdK2q8NnMKDAzlbdHAJCQ",
-  "changelog": "Sua triet de loi bao gia nham san pham khac (chi lay dung SP khop tu khoa/ma, cam AI doan gia), nhan dien chuan SDT Lao 8 so viet lien (VD: 57744734) de dung nhan khi khach da gui du thong tin",
+  "version": "1.1.6",
+  "released_at": "2026-12-08T12:24:49.021248+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.6/pancake_ai_sale-v1.1.6.zip",
+  "sha256": "55d076f008fecdaacc5b2863490f8d4e60237b627e23b40f7cdf304d27d43bb6",
+  "signature": "zvhgl6HQfBjdBsw9JVqAZzMhEpQ0a8fMPu96dGWIKEmhlQJW_x_baZLEpdCJ5XBnMexgDM0pA2TdUjw29yxCDA",
+  "changelog": "Chuyen nhan vien im lang khi AI timeout/anh mo, bo qua sticker Facebook, tu dong chot don im lang khi khach gui anh phieu gui hang/SDT+dia chi, chan tuyet doi AI/Follow-up gui vao binh luan cong khai, tu dong gui cau tra loi nhanh + anh SP cho hoi thoai INBOX mo tu Private Reply binh luan (DMT43)",
   "min_updater_version": "1.0.0"
 }

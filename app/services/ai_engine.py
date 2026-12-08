@@ -694,15 +694,11 @@ class AIEngine:
                 temperature=settings.OPENAI_TEMPERATURE,
             )
         except Exception as e:
-            logger.error(f"OpenAI API error (all models failed): {e}")
-            if lang == Language.LAO:
-                reply_text = "ໂດຍ ກະລຸນາລໍຖ້າຈັກໜ່ອຍເດີເຈົ້າ ນ້ອງກຳລັງກວດສອບໃຫ້ເຈົ້າ 🙏"
-            else:
-                reply_text = "Dạ anh/chị vui lòng chờ một chút ạ, nhân viên sẽ hỗ trợ ngay."
+            logger.error(f"OpenAI API error (all models failed): {e} → chuyển nhân viên im lặng")
             return {
-                "reply": reply_text,
+                "reply": "",
                 "language": lang,
-                "is_escalate": True,  # Lỗi AI → chuyển nhân viên
+                "is_escalate": True,  # Lỗi/timeout AI → chuyển nhân viên im lặng, không nhắn câu chờ ra cho khách
                 "is_order_confirmed": False,
                 "order_data": None,
             }
@@ -892,34 +888,33 @@ class AIEngine:
         - Nếu không rõ/không nhận diện được thì hỏi lại khách, không tự suy đoán.
         """
         if not settings.is_openai_configured or not image_urls:
-            return (
-                "ຂໍໂທດເຈົ້າ ນ້ອງຍັງບໍ່ສາມາດເບິ່ງຮູບໄດ້ຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍບອກຊື່ ຫຼື ລະຫັດສິນຄ້າທີ່ສົນໃຈໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
-            )
+            return ""
 
         import base64
-        product_ctx = await self._build_product_context(db, customer_question)
+        matched_ctx = ""
+        if (customer_question or "").strip():
+            matched_ctx = await self._build_product_context(db, customer_question)
         content_blocks: list[dict] = [
             {
                 "type": "text",
                 "text": (
-                    "Bạn là nhân viên tư vấn bán hàng chuyên nghiệp. Khách hàng vừa gửi hình ảnh.\n"
-                    f"Danh sách sản phẩm của shop:\n{product_ctx}\n\n"
-                    f"Câu hỏi kèm theo của khách: {customer_question or '(Khách chỉ gửi ảnh, không kèm chữ)'}\n\n"
-                    "Yêu cầu bắt buộc:\n"
-                    "1. ĐẶC BIỆT QUAN TRỌNG - Nếu ảnh là ảnh chụp màn hình số điện thoại (VD: kiểm tra số *123#, MSISDN, 020..., 030..., danh bạ, hoặc ảnh ghi số điện thoại khách gửi để đặt hàng, KHÔNG phải ảnh sản phẩm):\n"
-                    "   - Đọc chính xác số điện thoại trong ảnh.\n"
-                    "   - Trả lời NGẮN GỌN, lịch sự bằng tiếng Lào: gửi lại đúng số điện thoại vừa đọc được để xác nhận với khách và cảm ơn khách (VD: \"ຂອບໃຈຫຼາຍໆເດີ້ເຈົ້າ 🙏 ນ້ອງໄດ້ຮັບເບີໂທຂອງເຈົ້າແລ້ວ: [SỐ ĐIỆN THOẠI] ❤️\").\n"
-                    "   - TUYỆT ĐỐI KHÔNG hỏi lại tên/mã sản phẩm hay xin lại số điện thoại nữa.\n"
-                    "2. Nếu ảnh là ảnh sản phẩm / hóa đơn / ảnh khác:\n"
-                    "   - Quan sát kỹ ảnh: nhận diện sản phẩm, màu sắc, mẫu mã và đọc mọi chữ/mã số/giá trong ảnh (OCR).\n"
-                    "   - Đối chiếu với danh sách sản phẩm của shop ở trên nếu khớp.\n"
-                    "   - Trả lời khách hàng HOÀN TOÀN BẰNG TIẾNG LÀO tự nhiên, lịch sự.\n"
-                    "   - Nếu ảnh sản phẩm bị mờ, tối, thiếu thông tin hoặc không chắc chắn sản phẩm nào: TUYỆT ĐỐI KHÔNG tự suy đoán, hãy lịch sự hỏi lại khách bằng tiếng Lào để khách gửi ảnh rõ hơn hoặc cho biết tên/mã sản phẩm."
+                    "Bạn là nhân viên tư vấn bán hàng chuyên nghiệp tại Lào. Khách hàng vừa gửi hình ảnh.\n"
+                    + (f"Thông tin tham khảo:\n{matched_ctx}\n\n" if matched_ctx else "")
+                    + f"Tin nhắn kèm theo của khách: {customer_question or '(Khách chỉ gửi ảnh)'}\n\n"
+                    "QUY TẮC BẮT BUỘC (kiểm tra theo đúng thứ tự ưu tiên 1 → 2 → 3):\n"
+                    "1. ƯU TIÊN SỐ 1 — Nếu ảnh là PHIẾU GỬI HÀNG / BILL NHÀ XE (HAL, ຮຸ່ງອາລຸນ, ອານຸສິດ, ມີໄຊ, ຢູນິເທວ...), HÓA ĐƠN CŨ, GIẤY GHI TAY hoặc ẢNH CHỤP MÀN HÌNH có chứa CẢ SỐ ĐIỆN THOẠI VÀ ĐỊA CHỈ / CHI NHÁNH NHẬN HÀNG:\n"
+                    "   - Đọc chính xác SĐT và địa chỉ/chi nhánh trong ảnh.\n"
+                    "   - CHỈ TRẢ VỀ ĐÚNG 1 DÒNG DUY NHẤT theo mẫu (không giải thích thêm): [ORDER_IMAGE_INFO] phone=<SĐT> | address=<Địa chỉ hoặc chi nhánh>\n"
+                    "2. ƯU TIÊN SỐ 2 — Nếu ảnh CHỈ chứa SỐ ĐIỆN THOẠI (VD: ảnh kiểm tra số *123#, MSISDN, 020..., 030..., danh bạ) mà CHƯA có địa chỉ/chi nhánh:\n"
+                    "   - CHỈ TRẢ VỀ ĐÚNG 1 DÒNG DUY NHẤT theo mẫu: [PHONE_IMAGE_INFO] phone=<SĐT>\n"
+                    "3. ƯU TIÊN SỐ 3 — Nếu chắc chắn là ảnh SẢN PHẨM khách hỏi mua:\n"
+                    "   - Nhận diện sản phẩm, màu sắc, mẫu mã trong ảnh và trả lời NGẮN GỌN hoàn toàn bằng TIẾNG LÀO lịch sự.\n"
+                    "   - TUYỆT ĐỐI KHÔNG tự bịa giá hoặc lấy giá sản phẩm khác. Nếu ảnh mờ, không rõ sản phẩm gì hoặc là ảnh linh tinh/biểu cảm → chỉ trả về đúng từ: [ESCALATE]"
                 ),
             }
         ]
 
-        async with httpx.AsyncClient(timeout=15.0) as hc:
+        async with httpx.AsyncClient(timeout=18.0) as hc:
             for url in image_urls[:2]:
                 img_ref = url
                 try:
@@ -935,17 +930,16 @@ class AIEngine:
         try:
             reply, _ = await self._chat_with_fallback(
                 messages=[{"role": "user", "content": content_blocks}],
-                max_tokens=settings.OPENAI_MAX_TOKENS,
-                temperature=0.4,
+                max_tokens=220,
+                temperature=0.2,
             )
             if reply:
-                return reply
+                return reply.strip()
         except Exception as e:
-            logger.warning(f"analyze_customer_image error: {e}")
+            logger.warning(f"analyze_customer_image error: {e} → chuyển nhân viên im lặng")
 
-        return (
-            "ຂໍໂທດເຈົ້າ ຮູບພາບບໍ່ຄ່ອຍຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍສົ່ງຮູບທີ່ຊັດເຈນກວ່ານີ້ ຫຼື ແຈ້ງຊື່/ລະຫັດສິນຄ້າໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
-        )
+        # Lỗi/timeout Vision → im lặng chuyển nhân viên, TUYỆT ĐỐI không nhắn câu 'ảnh không rõ nét, xin gửi mã SP'
+        return ""
 
     async def transcribe_audio(self, audio_url: str) -> str:
         """

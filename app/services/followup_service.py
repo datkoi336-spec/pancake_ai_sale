@@ -342,6 +342,29 @@ class FollowupService:
                 return True
         return False
 
+    async def _is_comment_conversation(self, db: AsyncSession, conv: Conversation) -> bool:
+        """Kiểm tra hội thoại có phải là luồng BÌNH LUẬN Facebook không — tuyệt đối không gửi Follow-up vào bình luận."""
+        stmt = (
+            select(Message.content, Message.raw_payload)
+            .where(Message.conversation_id == conv.id)
+            .order_by(Message.created_at.desc())
+            .limit(15)
+        )
+        rows = (await db.execute(stmt)).all()
+        for content, raw_p in rows:
+            low_c = (content or "").lower()
+            if (
+                "ກວດເບິ່ງຂໍ້ຄວາມທີ່ນ້ອງສົ່ງໄປສ່ວນຕົວ" in low_c
+                or "kiểm tra tin nhắn mình đã gửi riêng" in low_c
+                or "inbox riêng" in low_c
+            ):
+                return True
+            if raw_p:
+                low_r = raw_p.lower()
+                if '"comment_id"' in low_r or '"type": "comment"' in low_r or '"type":"comment"' in low_r:
+                    return True
+        return False
+
     async def _should_send_after_customer_reply(self, db: AsyncSession, conv: Conversation, stage: str) -> bool:
         """Kiểm tra cục bộ (0 token AI) xem có nên gửi Follow-up sau khi khách phản hồi không."""
         if conv.order_notified or conv.status == ConversationStatus.CLOSED_ORDER:
@@ -442,7 +465,10 @@ class FollowupService:
                     logger.info("🛑 Follow-up vừa bị tắt trên Dashboard → dừng hàng đợi ngay lập tức.")
                     return sent_count
                 conv = await db.get(Conversation, rec.conversation_id)
-                if not conv or not conv.ai_enabled:
+                if not conv or not conv.ai_enabled or await self._is_comment_conversation(db, conv):
+                    if conv and conv.ai_enabled:
+                        conv.ai_enabled = False
+                        conv.status = ConversationStatus.AI_DISABLED
                     rec.status = "cancelled"
                     await db.commit()
                     continue
@@ -490,6 +516,12 @@ class FollowupService:
             if not force and not await self._is_followup_still_enabled(db):
                 logger.info("🛑 Follow-up vừa bị tắt trên Dashboard → dừng gửi ngay lập tức.")
                 break
+
+            if await self._is_comment_conversation(db, conv):
+                conv.ai_enabled = False
+                conv.status = ConversationStatus.AI_DISABLED
+                await db.commit()
+                continue
 
             if await self._customer_has_ordered(db, conv) or await self._customer_has_phone(db, conv):
                 # Hủy mọi tin queued nếu khách đã đặt hàng hoặc đã có số điện thoại

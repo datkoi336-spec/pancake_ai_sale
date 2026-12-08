@@ -1516,3 +1516,162 @@ async def test_no_wrong_product_quote_and_8digit_lao_phone(db_session):
     ctx_iron = await eng._build_product_context(db_session, "H37 bàn là hơi nước")
     assert "H37" in ctx_iron
     assert "BANBONY" not in ctx_iron
+
+
+@pytest.mark.asyncio
+async def test_customer_receipt_image_closes_silently_and_sticker_ignored(db_session):
+    from app.services.conversation_service import ConversationService
+
+    cs = ConversationService()
+    # 1. Sticker 👍 của Facebook phải bị bỏ qua, không coi là ảnh sản phẩm
+    sticker_payload = {
+        "attachments": [
+            {"type": "sticker", "sticker_id": "369239263222822", "url": "https://scontent.xx.fbcdn.net/like.png"}
+        ]
+    }
+    assert cs._extract_attachment_urls(sticker_payload, "image") == []
+
+    # 2. Khách gửi ảnh phiếu gửi hàng / SĐT + địa chỉ → lưu SĐT + địa chỉ và chốt đơn IM LẶNG (không nhắn hỏi mã SP)
+    receipt_payload = {
+        "attachments": [
+            {"type": "image", "url": "https://example.com/hal_receipt.jpg"}
+        ]
+    }
+    with patch(
+        "app.services.conversation_service.ai_engine.analyze_customer_image",
+        new=AsyncMock(return_value="[ORDER_IMAGE_INFO] phone=02057744734 | address=ອານຸສິດ ສາຂາໂພນຕ້ອງ ວຽງຈັນ"),
+    ), patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send, \
+       patch("app.services.conversation_service.telegram_service.send_message", new=AsyncMock(return_value={"ok": True})):
+        await cs.process_incoming_message(
+            db=db_session,
+            pancake_conversation_id="p_receipt_img_1",
+            page_id="p_1",
+            message_text="[Hình ảnh]",
+            sender_type="customer",
+            sender_name="Mos Sis Toos",
+            raw_payload=receipt_payload,
+        )
+        mock_send.assert_not_awaited()
+
+    from sqlalchemy import select
+    conv = (await db_session.execute(select(Conversation).where(Conversation.pancake_conversation_id == "p_receipt_img_1"))).scalar_one()
+    assert conv.customer_phone == "02057744734"
+    assert "ອານຸສິດ" in (conv.customer_address or "")
+    assert conv.status == ConversationStatus.CLOSED_ORDER
+    assert conv.ai_enabled is False
+
+    # 3. Khi Vision timeout hoặc ảnh mờ → chuyển nhân viên IM LẶNG (không nhắn 'ຮູບພາບບໍ່ຄ່ອຍຊັດເຈນ...')
+    with patch(
+        "app.services.conversation_service.ai_engine.analyze_customer_image",
+        new=AsyncMock(return_value=""),
+    ), patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock()) as mock_send2:
+        await cs.process_incoming_message(
+            db=db_session,
+            pancake_conversation_id="p_blurry_img_2",
+            page_id="p_1",
+            message_text="[Hình ảnh]",
+            sender_type="customer",
+            sender_name="Blur User",
+            raw_payload=receipt_payload,
+        )
+        mock_send2.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_comment_threads_never_receive_inbox_ai_or_followup(db_session):
+    from app.workers.polling_worker import PollingWorker
+    from app.services.followup_service import FollowupService
+
+    # 1. PollingWorker phải bỏ qua hoàn toàn hội thoại có type=COMMENT
+    worker = PollingWorker()
+    with patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock()) as mock_get_msgs:
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_post1_cmt1", "type": "COMMENT", "page_id": "p1", "customers": [{"id": "u1", "name": "Aiy Ter"}]},
+            sync_only=False,
+        )
+        mock_get_msgs.assert_not_awaited()
+
+    # 2. FollowupService tuyệt đối không được gửi Follow-up Mốc 1/2/3 vào luồng bình luận đã lưu từ trước
+    svc = FollowupService()
+    await svc.save_settings(db_session, {"enabled": True, "stage_30m_minutes": 10})
+    conv = Conversation(
+        pancake_conversation_id="p1_comment_old",
+        page_id="p1",
+        customer_name="Aiy Ter",
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+        last_customer_message_at=datetime.utcnow() - timedelta(minutes=25),
+    )
+    db_session.add(conv)
+    await db_session.flush()
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.STAFF,
+        content="ສະບາຍດີ Aiy Ter , ລົບກວນລູກຄ້າກວດເບິ່ງຂໍ້ຄວາມທີ່ນ້ອງສົ່ງໄປສ່ວນຕົວເດີ",
+    ))
+    await db_session.commit()
+
+    with patch("app.services.followup_service.pancake_inbox.send_message", new=AsyncMock()) as mock_fu_send:
+        sent = await svc.run_followups(db_session, force=True)
+        assert sent == 0
+        mock_fu_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_private_reply_inbox_dmt43_sends_quick_reply_and_photos(db_session):
+    import json
+    from app.models.product import Product
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+
+    db_session.add(Product(
+        code="DMT43",
+        name="Cây lau rửa xe DMT43",
+        price=149000,
+        is_active=True,
+        auto_reply_template=json.dumps([
+            {"text": "DMT43 ໄມ້ຖູລ້າງລົດ ລາຄາ 149,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/dmt43.jpg"]}
+        ]),
+    ))
+    await db_session.commit()
+
+    fake_msgs = {
+        "messages": [
+            {
+                "id": "m_pr_1",
+                "message": "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình. (Link Facebook)",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+            {
+                "id": "m_pr_2",
+                "message": "",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "attachments": [
+                    {
+                        "type": "post",
+                        "description": "DMT43/ 🚗 ລ້າງລົດເອງງ່າຍໆ ສະດວກສະບາຍ ບໍ່ຕ້ອງງໍ້ຮ້ານ!",
+                        "comment": {"content": "ເທົ່າໃດ"},
+                    }
+                ],
+            },
+            {
+                "id": "m_pr_3",
+                "message": "ສະບາຍດີ Thong Chanthaphong",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+        ]
+    }
+    worker = PollingWorker()
+    with patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_msgs)), \
+         patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send:
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_thong_dmt43", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-08T19:16:00", "customers": [{"id": "u_thong", "name": "Thong Chanthaphong"}]},
+            sync_only=False,
+        )
+        assert mock_send.await_count == 1
+        assert "DMT43" in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/dmt43.jpg"]

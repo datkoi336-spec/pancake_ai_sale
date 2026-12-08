@@ -294,6 +294,29 @@ class PollingWorker:
         conv_id = str(conv_data.get("id", ""))
         if not conv_id:
             return
+
+        # Bỏ qua hoàn toàn hội thoại BÌNH LUẬN (COMMENT) — chỉ xử lý tin nhắn INBOX (Messenger)
+        conv_type = str(conv_data.get("type") or conv_data.get("conversation_type") or "").strip().upper()
+        is_comment_conv = (
+            "COMMENT" in conv_type
+            or (conv_type and conv_type != "INBOX")
+            or bool(conv_data.get("comment_id"))
+            or (bool(conv_data.get("post_id")) and conv_type != "INBOX")
+        )
+        from app.models.conversation import Conversation, ConversationStatus, MessageSender
+        from sqlalchemy import select
+        existing_conv = (
+            await db.execute(
+                select(Conversation).where(Conversation.pancake_conversation_id == conv_id)
+            )
+        ).scalar_one_or_none()
+        if is_comment_conv:
+            if existing_conv and (existing_conv.ai_enabled or existing_conv.status != ConversationStatus.AI_DISABLED):
+                existing_conv.ai_enabled = False
+                existing_conv.status = ConversationStatus.AI_DISABLED
+                await db.commit()
+            return
+
         _set_bounded(_conv_seen_map, conv_id, bool(conv_data.get("seen", False)))
 
         page_id = str(conv_data.get("page_id") or settings.PANCAKE_PAGE_ID)
@@ -303,13 +326,6 @@ class PollingWorker:
         customer_name = customer.get("name") or "Khách hàng"
 
         # Tạo/cập nhật conversation vào DB để hiện ngay trên Dashboard
-        from app.models.conversation import Conversation, MessageSender
-        from sqlalchemy import select
-        existing_conv = (
-            await db.execute(
-                select(Conversation).where(Conversation.pancake_conversation_id == conv_id)
-            )
-        ).scalar_one_or_none()
         is_new_conv = existing_conv is None
 
         conv = await conversation_service.get_or_create_conversation(
@@ -344,6 +360,16 @@ class PollingWorker:
         messages = msg_data.get("messages") or msg_data.get("data") or []
         if not messages:
             return
+
+        # Chỉ chặn luồng BÌNH LUẬN CÔNG KHAI nếu conv_type không phải INBOX và tin nhắn có comment_id/type=COMMENT
+        if conv_type != "INBOX":
+            for m_item in messages:
+                m_type = str(m_item.get("type") or "").strip().upper()
+                if m_item.get("comment_id") or "COMMENT" in m_type:
+                    conv.ai_enabled = False
+                    conv.status = ConversationStatus.AI_DISABLED
+                    await db.commit()
+                    return
 
         # Nạp các pancake_message_id đã lưu trong DB của hội thoại này để sau khi restart app KHÔNG BAO GIỜ rep lại tin cũ!
         from app.models.conversation import Message
@@ -427,6 +453,11 @@ class PollingWorker:
                 )
 
             _mark_processed_id(msg_id)
+
+        # Nếu là hội thoại INBOX được mở từ Private Reply bình luận (VD: "Bạn đang phản hồi bình luận..." + bài viết DMT43 + "ສະບາຍດີ ..."),
+        # khách chưa nhắn lại nhưng đã comment hỏi bài viết → tự động gửi ngay Câu trả lời nhanh + ảnh sản phẩm đúng mã bài viết!
+        if not sync_only and conv.ai_enabled and conv.last_ai_message_at is None:
+            await conversation_service.maybe_send_private_reply_quick_reply(db, conv)
 
 
 polling_worker = PollingWorker()
