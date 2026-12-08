@@ -343,32 +343,25 @@ class FollowupService:
         return False
 
     async def _should_send_after_customer_reply(self, db: AsyncSession, conv: Conversation, stage: str) -> bool:
-        """Nếu khách đã trả lời từ lúc đưa vào hàng đợi, AI đọc lại hội thoại trước khi quyết định gửi."""
-        if not settings_configured_ai():
+        """Kiểm tra cục bộ (0 token AI) xem có nên gửi Follow-up sau khi khách phản hồi không."""
+        if conv.order_notified or conv.status == ConversationStatus.CLOSED_ORDER:
             return False
-        try:
-            stmt = (
-                select(Message.sender, Message.content)
+        if await self._has_customer_phone(db, conv):
+            return False
+        if await self._has_customer_declined(db, conv):
+            return False
+        latest = (
+            await db.execute(
+                select(Message.sender)
                 .where(Message.conversation_id == conv.id)
-                .order_by(Message.created_at.desc())
-                .limit(4)
+                .order_by(Message.created_at.desc(), Message.id.desc())
+                .limit(1)
             )
-            rows = list(reversed((await db.execute(stmt)).all()))
-            transcript = "\n".join(f"{s}: {c[:140]}" for s, c in rows if c)
-            prompt = (
-                f"Hội thoại gần đây:\n{transcript}\n\n"
-                f"Hệ thống định gửi tin nhắn Follow-up mốc {stage}. "
-                "Khách vừa có phản hồi mới. Nếu khách đã đặt hàng, đã từ chối, hoặc đã được trả lời đầy đủ rồi thì trả lời NO; "
-                "nếu vẫn cần nhắc lại để chốt đơn thì trả lời YES. Chỉ trả lời đúng 1 từ: YES hoặc NO."
-            )
-            ans, _ = await ai_engine._chat_with_fallback(
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=5,
-                temperature=0,
-            )
-            return "YES" in (ans or "").strip().upper()
-        except Exception:
+        ).scalar_one_or_none()
+        # Nếu nhân viên đã tiếp quản sau cùng thì không gửi follow-up đè lên
+        if latest == MessageSender.STAFF:
             return False
+        return True
 
     @staticmethod
     def _resolve_stage_photo(stage: str, cfg: Optional[dict]) -> Optional[list[str]]:
@@ -394,6 +387,12 @@ class FollowupService:
             content_urls = self._resolve_stage_photo(rec.stage, cfg)
             await pancake_inbox.send_message(
                 conv.pancake_conversation_id, rec.message_text, content_urls=content_urls
+            )
+            from app.services.staff_control import staff_control
+            await staff_control.record_ai_sent(
+                conv.pancake_conversation_id,
+                sent_texts=[rec.message_text],
+                has_photos=bool(content_urls),
             )
             db.add(Message(
                 conversation_id=conv.id,

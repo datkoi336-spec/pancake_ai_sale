@@ -42,7 +42,8 @@ class PancakeInboxService:
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                timeout=30.0,
+                timeout=20.0,
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20),
                 headers={
                     "Content-Type": "application/json",
                     "Accept": "application/json",

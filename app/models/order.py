@@ -27,6 +27,7 @@ class Order(Base):
     customer_phone: Mapped[str] = mapped_column(String(50), nullable=True)
     customer_address: Mapped[str] = mapped_column(Text, nullable=True)
     # Chi tiết đơn hàng (JSON text)
+    product_code: Mapped[str] = mapped_column(String(100), nullable=True, index=True)
     items_json: Mapped[str] = mapped_column(Text, nullable=True)
     total_amount: Mapped[float] = mapped_column(Float, nullable=True)
     shipping_fee: Mapped[float] = mapped_column(Float, default=0)

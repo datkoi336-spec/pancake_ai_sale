@@ -1,9 +1,9 @@
 {
-  "version": "1.1.3",
-  "released_at": "2026-12-07T17:11:43.540339+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.3/pancake_ai_sale-v1.1.3.zip",
-  "sha256": "ba9d983f41725cc33f0b77c5bcaac117b73ec360a79a9a478f4b435668a29640",
-  "signature": "zizt5eUo5AFig1AYuMJ_8N6imH4874wfp0xp33IWPf_sFhaHi3vKzdjmp-E9kAbzossqxXZQBa7NCSjH22EfCw",
-  "changelog": "Nhan dien ma SP chi tu CONTENT bai viet (T46), prompt chot don Lao, giao dien moi + che do Sang/Toi, reset thong ke theo ngay, chan AI nhan sai cho va gui trung, toi uu tai API & RAM, xem lich su chat + xuat CSV don hang, cai API Key/Telegram tren web, timeout 9s, nut Auto-Update canh toolTD",
+  "version": "1.1.4",
+  "released_at": "2026-12-08T09:40:51.529502+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.4/pancake_ai_sale-v1.1.4.zip",
+  "sha256": "6b203561480d8520898c1ae9c05ca76e215236b8296be07cbfa90d0af85144b9",
+  "signature": "LBm2qQPYoe6uqm-UXHd67MPQUTRk_hQ9rHrWvDB3xiWDsfhHvRVXRCxC5E9C_heC3if03Hyy_XJgXXszCNRaBQ",
+  "changelog": "Toi uu giam 50-70% token AI (cat Xin chao thua, trich xuat don Regex 0-token, FAQ tieng Lao 0-token), phan hoi <=3s cho 5+ khach cung luc (SQLite WAL, Semaphore 8, polling 3s), chan AI nhan lai tin cu sau restart/Follow-up, bieu do cot ma da chot don chinh xac 100%, bo icon SVG hien dai",
   "min_updater_version": "1.0.0"
 }

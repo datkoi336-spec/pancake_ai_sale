@@ -108,13 +108,13 @@ class ProductService:
             return None
         # Ưu tiên dạng có dấu / (VD: V150/..., /V150, DMT21/..., DMT-01/)
         slash_match = re.search(
-            r'(?:^|\s)/([A-Za-z]{1,10}-?\d{1,6})\b|\b([A-Za-z]{1,10}-?\d{1,6})/',
+            r'(?:^|\s)/([A-Za-z]{1,10}-?\d{1,6})(?![A-Za-z0-9])|(?<![A-Za-z0-9])([A-Za-z]{1,10}-?\d{1,6})/',
             combined,
         )
         if slash_match:
             return (slash_match.group(1) or slash_match.group(2)).upper()
-        # Dạng mã chữ+số đứng riêng (VD: V150, DMT21, DMT-01, V6)
-        code_match = re.search(r'\b([A-Za-z]{1,6}-?\d{1,6})\b', combined)
+        # Dạng mã chữ+số đứng riêng (hỗ trợ cả khi dính sát chữ Lào/emoji/dấu chấm như T46ກາງເກງ, cg352...)
+        code_match = re.search(r'(?<![A-Za-z0-9])([A-Za-z]{1,6}-?\d{1,6})(?![A-Za-z0-9])', combined)
         if code_match:
             return code_match.group(1).upper()
         return None
@@ -127,13 +127,13 @@ class ProductService:
         candidates: list[str] = []
         seen: set[str] = set()
 
-        for m in re.finditer(r'(?:^|\s)/([A-Za-z]{1,10}-?\d{1,6})\b|\b([A-Za-z]{1,10}-?\d{1,6})/', combined):
+        for m in re.finditer(r'(?:^|\s)/([A-Za-z]{1,10}-?\d{1,6})(?![A-Za-z0-9])|(?<![A-Za-z0-9])([A-Za-z]{1,10}-?\d{1,6})/', combined):
             c = (m.group(1) or m.group(2)).upper()
             if c not in seen:
                 seen.add(c)
                 candidates.append(c)
 
-        for m in re.finditer(r'\b([A-Za-z]{1,10}-?\d{1,6})\b', combined):
+        for m in re.finditer(r'(?<![A-Za-z0-9])([A-Za-z]{1,10}-?\d{1,6})(?![A-Za-z0-9])', combined):
             c = m.group(1).upper()
             if c not in seen:
                 seen.add(c)

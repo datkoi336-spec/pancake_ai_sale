@@ -1322,3 +1322,170 @@ async def test_dashboard_update_check_endpoint():
     assert res["has_update"] is True
     assert res["changelog"] == "Fix & UI"
     assert res["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_zero_token_faqs_and_local_order_extract(db_session):
+    from app.services.ai_engine import AIEngine, settings as ai_settings
+
+    eng = AIEngine()
+    conv = Conversation(
+        pancake_conversation_id="p_faq_0tok",
+        page_id="p_1",
+        customer_name="Somsak",
+        status=ConversationStatus.AI_ACTIVE,
+    )
+    db_session.add(conv)
+    await db_session.flush()
+    db_session.add(Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="ບ້ານໂພນຕ້ອງ ເມືອງຈັນທະບູລີ ວຽງຈັນ 02099887766",
+    ))
+    await db_session.commit()
+
+    with patch.object(ai_settings, "OPENAI_API_KEY", "KEY_TEST"), \
+         patch.object(eng, "_chat_with_fallback", new=AsyncMock()) as mock_chat:
+        r_ship = await eng.generate_reply(db_session, conv, "ສົ່ງຟຣີບໍ?")
+        r_days = await eng.generate_reply(db_session, conv, "ຈັກມື້ຮອດ?")
+        extracted = await eng._extract_order_data(db_session, conv, "")
+        mock_chat.assert_not_awaited()
+
+    assert "ສົ່ງຟຣີ" in r_ship["reply"]
+    assert "2-3 ມື້" in r_days["reply"]
+    assert extracted["customer_phone"] == "02099887766"
+    assert "ວຽງຈັນ" in (extracted["customer_address"] or "")
+
+
+@pytest.mark.asyncio
+async def test_five_concurrent_customers_reply_within_3_seconds(db_session):
+    import asyncio
+    import time
+    from app.services.ai_engine import AIEngine, settings as ai_settings
+
+    eng = AIEngine()
+    convs = []
+    for i in range(5):
+        c = Conversation(
+            pancake_conversation_id=f"p_conc_{i}",
+            page_id="p_1",
+            customer_name=f"Khach {i}",
+            status=ConversationStatus.AI_ACTIVE,
+        )
+        db_session.add(c)
+        convs.append(c)
+    await db_session.commit()
+
+    async def fake_ai(messages, max_tokens=0, temperature=0.0):
+        await asyncio.sleep(0.4)  # Giả lập độ trễ thực tế của Gemini Flash
+        assert max_tokens <= 180
+        return "ໂດຍເຈົ້າ ລາຄາ 149,000 ກີບ ສົ່ງຟຣີເຈົ້າ", "gemini"
+
+    t0 = time.monotonic()
+    with patch.object(ai_settings, "OPENAI_API_KEY", "KEY_TEST"), \
+         patch.object(eng, "_chat_with_fallback", side_effect=fake_ai):
+        results = await asyncio.gather(*(
+            eng.generate_reply(db_session, c, f"ລາຄາເທົ່າໃດ? #{idx}")
+            for idx, c in enumerate(convs)
+        ))
+    elapsed = time.monotonic() - t0
+
+    assert len(results) == 5
+    assert all("149,000" in r["reply"] for r in results)
+    # 5 khách chạy song song phải xong dưới 3 giây (thực tế ~0.4-0.8s)
+    assert elapsed < 3.0
+
+
+@pytest.mark.asyncio
+async def test_orders_by_code_chart_stats_accuracy(db_session):
+    from app.api.dashboard_api import get_orders_by_code
+    from app.models.order import Order, OrderStatus
+    from app.models.product import Product
+    from app.services.conversation_service import conversation_service
+
+    today_now = conversation_service.get_today_start_utc() + timedelta(hours=2)
+    yesterday = conversation_service.get_today_start_utc() - timedelta(hours=3)
+
+    db_session.add_all([
+        Product(code="T46", name="Quần jogger T46", price=149000, is_active=True),
+        Product(code="CG352", name="Máy bắn đinh CG352", price=299000, is_active=True),
+    ])
+    c1 = Conversation(pancake_conversation_id="p_chart_1", page_id="p1", customer_name="A", status=ConversationStatus.CLOSED_ORDER, created_at=today_now, updated_at=today_now)
+    c2 = Conversation(pancake_conversation_id="p_chart_2", page_id="p1", customer_name="B", status=ConversationStatus.AI_ACTIVE, created_at=today_now, updated_at=today_now)
+    c3 = Conversation(pancake_conversation_id="p_chart_3", page_id="p1", customer_name="C", customer_phone="02077778888", status=ConversationStatus.AI_ACTIVE, last_customer_message_at=today_now, created_at=today_now, updated_at=today_now)
+    c4 = Conversation(pancake_conversation_id="p_chart_4", page_id="p1", customer_name="D", status=ConversationStatus.CLOSED_ORDER, created_at=yesterday, updated_at=yesterday)
+    db_session.add_all([c1, c2, c3, c4])
+    await db_session.flush()
+
+    # c2 có đơn đã chốt nhưng chưa ghi product_code → tự giải mã chính xác từ CONTENT bài quảng cáo cg352
+    # c3 chỉ có SĐT chưa chốt đơn → KHÔNG được tính vào biểu đồ đơn đã chốt
+    db_session.add_all([
+        Message(conversation_id=c2.id, sender=MessageSender.CUSTOMER, content="[Quảng cáo/Đính kèm]: cg352... 🔥 ເຄື່ອງຍິງຕະປູໄຟຟ້າ", created_at=today_now),
+        Message(conversation_id=c3.id, sender=MessageSender.CUSTOMER, content="[Quảng cáo/Đính kèm]: T46 ກາງເກງ jogger", created_at=today_now),
+    ])
+    db_session.add_all([
+        Order(conversation_id=c1.id, product_code="T46", customer_name="A1", created_at=today_now),
+        Order(conversation_id=c1.id, product_code="T46", customer_name="A2", created_at=today_now),
+        Order(conversation_id=c2.id, product_code=None, customer_name="B1", created_at=today_now),
+        Order(conversation_id=c4.id, product_code="CG352", customer_name="Yesterday", created_at=yesterday),
+    ])
+    await db_session.commit()
+
+    today_res = await get_orders_by_code(today_only=True, db=db_session)
+    assert today_res["total_orders"] == 3
+    assert today_res["items"][0]["code"] == "T46"
+    assert today_res["items"][0]["orders"] == 2
+    assert today_res["items"][1]["code"] == "CG352"
+    assert today_res["items"][1]["orders"] == 1
+
+    all_res = await get_orders_by_code(today_only=False, db=db_session)
+    assert all_res["total_orders"] == 4
+    counts_map = {it["code"]: it["orders"] for it in all_res["items"]}
+    assert counts_map == {"T46": 2, "CG352": 2}
+
+
+@pytest.mark.asyncio
+async def test_polling_after_restart_and_followup_never_replies_to_old_customer_message(db_session):
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+
+    # Giả lập app vừa restart → RAM cache trống rỗng, hội thoại cũ đã tồn tại trong DB từ sáng
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+
+    conv = Conversation(
+        pancake_conversation_id="p1_conv_restart_fu",
+        page_id="p1",
+        customer_name="Souvanthong",
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+    )
+    db_session.add(conv)
+    await db_session.flush()
+    db_session.add(Message(
+        conversation_id=conv.id,
+        pancake_message_id="mid_old_cust_morning",
+        sender=MessageSender.CUSTOMER,
+        content="ລາຄາເທົ່າໃດ?",
+        processed=True,
+    ))
+    await db_session.commit()
+
+    # Follow-up Mốc 3 vừa gửi xong khiến hội thoại trồi lên đầu Pancake (tin cuối cùng là của Page/AI)
+    fake_msgs = {
+        "messages": [
+            {"id": "mid_old_cust_morning", "message": "ລາຄາເທົ່າໃດ?", "from": {"id": "cust_1", "name": "Souvanthong"}},
+            {"id": "mid_unseen_old_cust", "message": "cg645", "from": {"id": "cust_1", "name": "Souvanthong"}},
+            {"id": "mid_followup_stage3", "message": "🎁 ມີໂປຣໂມຊັ່ນພິເສດ 15.000 ກີບ", "from": {"id": "p1", "name": "Page"}},
+        ]
+    }
+    worker = PollingWorker()
+    with patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_msgs)), \
+         patch("app.workers.polling_worker.conversation_service.process_incoming_message", new=AsyncMock()) as mock_proc:
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_conv_restart_fu", "page_id": "p1", "updated_at": "2026-12-08T16:31:00", "customers": [{"id": "cust_1", "name": "Souvanthong"}]},
+            sync_only=False,
+        )
+        # Tuyệt đối KHÔNG được gọi AI trả lời lại tin nhắn cũ của khách!
+        for call in mock_proc.await_args_list:
+            assert call.kwargs.get("sender_type") != "customer"

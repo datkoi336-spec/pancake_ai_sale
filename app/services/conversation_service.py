@@ -858,7 +858,9 @@ class ConversationService:
 
             # 13. Xử lý chốt đơn
             if is_order_confirmed:
-                await self._handle_order_confirmed(db, conv, order_data or {}, lang)
+                await self._handle_order_confirmed(
+                    db, conv, order_data or {}, lang, product_code=product_code
+                )
 
             # Đánh dấu đã xử lý
             msg.processed = True
@@ -917,18 +919,54 @@ class ConversationService:
                 return True
         return False
 
+    async def resolve_conversation_product_code(
+        self, db: AsyncSession, conversation_id: int
+    ) -> Optional[str]:
+        """Xác định chính xác mã sản phẩm của hội thoại từ CONTENT bài viết/quảng cáo."""
+        from app.services.product_service import product_service
+
+        hist_stmt = (
+            select(Message.content, Message.raw_payload)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(25)
+        )
+        rows = (await db.execute(hist_stmt)).all()
+        for h_content, h_raw in rows:
+            is_ad_msg = (
+                (h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"))
+                or (h_raw and ("ad_id" in h_raw or "post_attachments" in h_raw))
+            )
+            if not is_ad_msg:
+                continue
+            post_content = self._extract_post_content(h_raw, h_content or "")
+            if post_content:
+                matched = await product_service.find_product_in_text(db, "", post_content)
+                if matched and matched.code:
+                    return matched.code.strip().upper()
+                # Nếu mã có trong CONTENT nhưng chưa lưu trong bảng products, vẫn lấy mã chuẩn đầu tiên
+                cands = product_service.extract_all_candidate_codes("", post_content)
+                if cands:
+                    return cands[0].strip().upper()
+        return None
+
     async def _handle_order_confirmed(
         self,
         db: AsyncSession,
         conv: Conversation,
         order_data: dict,
         lang: Language,
+        product_code: Optional[str] = None,
     ):
         """Xử lý khi khách xác nhận mua - lưu đơn và gửi Telegram"""
         # Chống gửi trùng
         if conv.order_notified:
             logger.warning(f"Đơn hàng conv {conv.pancake_conversation_id} đã thông báo rồi")
             return
+
+        resolved_code = (product_code or order_data.get("product_code") or "").strip().upper() or None
+        if not resolved_code:
+            resolved_code = await self.resolve_conversation_product_code(db, conv.id)
 
         items = order_data.get("items", [])
         total = float(order_data.get("total_amount") or 0)
@@ -937,6 +975,7 @@ class ConversationService:
         # Lưu đơn vào DB
         order = Order(
             conversation_id=conv.id,
+            product_code=resolved_code,
             customer_name=order_data.get("customer_name") or conv.customer_name,
             customer_phone=order_data.get("customer_phone") or conv.customer_phone,
             customer_address=order_data.get("customer_address") or conv.customer_address,

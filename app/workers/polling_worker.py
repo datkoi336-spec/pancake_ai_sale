@@ -48,6 +48,8 @@ class PollingWorker:
         self._started_at: datetime = None
         self._page_error_counts: dict[str, int] = {}
         self._page_backoff_until: dict[str, float] = {}
+        self._last_followup_run: float = 0.0
+        self._last_comment_run: float = 0.0
 
     async def start(self):
         """Khởi động polling worker"""
@@ -110,8 +112,8 @@ class PollingWorker:
             return
 
         conversations = []
-        # Đồng bộ lần đầu lấy tối đa 5 trang; các chu kỳ sau chỉ lấy 2 trang mới nhất để giảm 60% tải Pancake API
-        max_pages = 5 if not self._initial_sync_done else 2
+        # Đồng bộ lần đầu lấy tối đa 5 trang; các chu kỳ sau chỉ lấy trang 1 mới nhất để phản hồi nhanh <=3s mà vẫn nhẹ tải Pancake API
+        max_pages = 5 if not self._initial_sync_done else 1
         now_mono = time.monotonic()
 
         for pid, tok in settings.get_pancake_pages():
@@ -180,8 +182,8 @@ class PollingWorker:
                 logger.info(f"✅ Đã đồng bộ {len(unique_convs)} hội thoại gần đây vào Dashboard")
             return
 
-        # Xử lý song song tối đa 5 khách cùng lúc để không bị nghẽn hàng đợi
-        sem = asyncio.Semaphore(5)
+        # Xử lý song song tối đa 8 khách cùng lúc để 5+ khách nhắn đồng thời đều được trả lời trong <=3 giây
+        sem = asyncio.Semaphore(8)
 
         async def _proc_one(cdata: dict):
             async with sem:
@@ -196,13 +198,19 @@ class PollingWorker:
 
         async with AsyncSessionLocal() as db:
             await self._check_unreplied_conversations(db)
-            from app.services.followup_service import followup_service
-            await followup_service.run_followups(db)
-            from app.services.comment_service import comment_service
-            await comment_service.poll_and_reply_comments(db)
+            now_bg = time.monotonic()
+            # Chỉ chạy Follow-up mỗi 60s và Comment Facebook mỗi 30s để vòng lặp 3s trả lời khách luôn siêu nhanh & mượt
+            if now_bg - self._last_followup_run >= 60.0:
+                self._last_followup_run = now_bg
+                from app.services.followup_service import followup_service
+                await followup_service.run_followups(db)
+            if now_bg - self._last_comment_run >= 30.0:
+                self._last_comment_run = now_bg
+                from app.services.comment_service import comment_service
+                await comment_service.poll_and_reply_comments(db)
 
     async def _check_unreplied_conversations(self, db):
-        """Nếu nhân viên không rep sau STAFF_TAKEOVER_TIMEOUT (mặc định 9 giây), bot tự rep tin khách chưa xử lý"""
+        """Nếu nhân viên không rep sau STAFF_TAKEOVER_TIMEOUT (mặc định 3 giây), bot tự rep tin khách chưa xử lý"""
         if not self._started_at:
             return
         from sqlalchemy import select
@@ -266,7 +274,7 @@ class PollingWorker:
 
         from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
         session_factory = async_sessionmaker(bind=db.bind, class_=AsyncSession, expire_on_commit=False)
-        sem = asyncio.Semaphore(5)
+        sem = asyncio.Semaphore(8)
 
         async def _reply_one(conv_pk: int, msg_pk: int):
             async with sem:
@@ -337,10 +345,34 @@ class PollingWorker:
         if not messages:
             return
 
+        # Nạp các pancake_message_id đã lưu trong DB của hội thoại này để sau khi restart app KHÔNG BAO GIỜ rep lại tin cũ!
+        from app.models.conversation import Message
+        existing_msg_ids = set(
+            (
+                await db.execute(
+                    select(Message.pancake_message_id).where(
+                        Message.conversation_id == conv.id,
+                        Message.pancake_message_id.is_not(None),
+                    )
+                )
+            ).scalars().all()
+        )
+
+        # Kiểm tra xem tin nhắn CUỐI CÙNG trên Pancake có phải là của shop/AI/nhân viên (không phải khách) không
+        last_parsed = pancake_inbox.parse_webhook_payload({
+            "conversation": {"id": conv_id, "page_id": page_id},
+            "message": messages[-1],
+            "sender": messages[-1].get("sender") or messages[-1].get("from") or {},
+        })
+        last_msg_is_from_page = last_parsed.get("sender_type") != "customer"
+
         last_index = len(messages) - 1
         for idx, msg in enumerate(messages):
             msg_id = str(msg.get("id", ""))
             if not msg_id or msg_id in _processed_message_ids:
+                continue
+            if msg_id in existing_msg_ids:
+                _mark_processed_id(msg_id)
                 continue
 
             # Parse payload
@@ -359,18 +391,26 @@ class PollingWorker:
             # Nếu tin nhắn chỉ có đính kèm quảng cáo (VD: DMT21/...), lưu nội dung đính kèm làm ngữ cảnh
             saved_text = msg_content or f"[Quảng cáo/Đính kèm]: {att_text[:800]}"
 
-            # Nếu đang sync lần đầu HOẶC đây là conversation mới thấy lần đầu mà chưa phải tin cuối cùng:
-            # chỉ lưu lịch sử vào DB, không để tin nhắn cũ từ quá khứ khóa AI
-            if sync_only or (is_new_conv and idx < last_index):
+            # Chỉ lưu lịch sử (KHÔNG kích hoạt AI rep) nếu:
+            # 1) đang sync lần đầu, HOẶC
+            # 2) là tin cũ nằm trước tin mới nhất trên hội thoại mới, HOẶC
+            # 3) tin cuối cùng trên Pancake ĐÃ LÀ của shop/AI/nhân viên (VD: vừa gửi Follow-up Mốc 1/2/3)
+            is_historical_only = (
+                sync_only
+                or (is_new_conv and idx < last_index)
+                or (idx < last_index and last_msg_is_from_page)
+            )
+            if is_historical_only:
                 sender_enum = {
                     "customer": MessageSender.CUSTOMER,
                     "staff": MessageSender.STAFF,
                 }.get(parsed["sender_type"], MessageSender.SYSTEM)
-                await conversation_service.save_message(
+                saved_m = await conversation_service.save_message(
                     db, conv, sender_enum, saved_text,
                     pancake_message_id=msg_id,
                     raw_payload=msg,
                 )
+                saved_m.processed = True
                 await db.commit()
             else:
                 await conversation_service.process_incoming_message(

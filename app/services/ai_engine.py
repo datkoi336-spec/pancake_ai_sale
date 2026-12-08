@@ -252,7 +252,11 @@ class AIEngine:
             )
         target_key = (api_key or keys[self._active_key_index % len(keys)]).strip()
         if target_key not in self._clients_by_key:
-            kwargs: dict = {"api_key": target_key}
+            kwargs: dict = {
+                "api_key": target_key,
+                "timeout": 12.0,
+                "max_retries": 1,
+            }
             if settings.OPENAI_BASE_URL:
                 kwargs["base_url"] = settings.OPENAI_BASE_URL.strip()
             self._clients_by_key[target_key] = AsyncOpenAI(**kwargs)
@@ -442,9 +446,9 @@ class AIEngine:
                             extra_att = f"\n[ສິນຄ້າ: {' | '.join(att_names[:2])}]"
                     except Exception:
                         pass
-                history.append({"role": "user", "content": self._compress_message_text(content, 320) + extra_att})
+                history.append({"role": "user", "content": self._compress_message_text(content, 220) + extra_att})
             elif msg.sender in (MessageSender.AI, MessageSender.STAFF):
-                max_len = 320 if content.startswith("[Quảng cáo/Đính kèm]:") else 200
+                max_len = 220 if content.startswith("[Quảng cáo/Đính kèm]:") else 160
                 history.append({"role": "assistant", "content": self._compress_message_text(content, max_len)})
         return history
 
@@ -517,6 +521,34 @@ class AIEngine:
             return "Dạ cảm ơn anh/chị nhiều ạ! 🙏❤️"
         return None
 
+    @classmethod
+    def _simple_faq_reply(cls, text: str, lang: Language) -> Optional[str]:
+        """Trả lời tức thì 0-token cho các câu hỏi FAQ Lào phổ biến (freeship / COD / kiểm tra hàng / mấy ngày tới)."""
+        raw = (text or "").strip()
+        if not raw or len(raw) > 55:
+            return None
+        if cls.has_real_phone(raw):
+            return None
+        low = raw.lower()
+        # Không chặn nếu khách hỏi giá, màu, size hoặc thông số sản phẩm
+        if any(k in low for k in ("ລາຄາ", "ເທົ່າໃດ", "ສີ", "ໄຊ", "size", "giá", "màu", "bao nhiêu", "ເທົ່າໄດ")):
+            return None
+        if any(k in low for k in ("ຈັກມື້", "ກີ່ມື້", "กี่วัน", "mấy ngày")):
+            if lang == Language.LAO:
+                return (
+                    "ໂດຍເຈົ້າ ຈັດສົ່ງພາຍໃນ 2-3 ມື້ຮອດເຈົ້າ, ສົ່ງຟຣີ + ກວດເຄື່ອງກ່ອນຈ່າຍເງິນໄດ້ເຈົ້າ ✅ "
+                    "ລູກຄ້າຝາກເບີໂທ ແລະ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ໃຫ້ນ້ອງຈັດສົ່ງໃຫ້ເລີຍບໍເຈົ້າ? 💛"
+                )
+            return "Dạ giao hàng trong 2-3 ngày tới ạ, miễn phí ship + được kiểm tra hàng trước khi thanh toán ✅ Anh/chị để lại SĐT và địa chỉ để shop gửi luôn nhé 💛"
+        if any(k in low for k in ("ກວດເຄື່ອງ", "ກວດສອບ", "ເກັບປາຍທາງ", "ສົ່ງຟຣີ", "ຄ່າສົ່ງ", "cod", "kiểm tra hàng", "freeship")):
+            if lang == Language.LAO:
+                return (
+                    "ໂດຍເຈົ້າ ທາງຮ້ານສົ່ງຟຣີທົ່ວປະເທດ, ມີເກັບເງິນປາຍທາງ ແລະ ສາມາດກວດສອບສິນຄ້າກ່ອນຈ່າຍເງິນໄດ້ເລີຍເຈົ້າ ✅ "
+                    "ລູກຄ້າຝາກເບີໂທ ແລະ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ໄວ້ໃຫ້ນ້ອງຈັດສົ່ງໃຫ້ເລີຍເດີເຈົ້າ 💛"
+                )
+            return "Dạ shop miễn phí ship toàn quốc, có thu hộ COD và được kiểm tra hàng trước khi thanh toán ạ ✅ Anh/chị gửi SĐT và địa chỉ để shop lên đơn ngay nhé 💛"
+        return None
+
     async def generate_reply(
         self,
         db: AsyncSession,
@@ -564,6 +596,17 @@ class AIEngine:
         if ack:
             return {
                 "reply": ack,
+                "language": lang,
+                "is_escalate": False,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }
+
+        # Câu hỏi FAQ phổ biến (freeship / COD / kiểm tra hàng / mấy ngày tới) → trả lời tức thì (0 token)
+        faq = self._simple_faq_reply(new_message, lang)
+        if faq:
+            return {
+                "reply": faq,
                 "language": lang,
                 "is_escalate": False,
                 "is_order_confirmed": False,
@@ -626,7 +669,7 @@ class AIEngine:
         try:
             reply_text, _ = await self._chat_with_fallback(
                 messages=messages,
-                max_tokens=min(settings.OPENAI_MAX_TOKENS, 220),
+                max_tokens=min(settings.OPENAI_MAX_TOKENS, 180),
                 temperature=settings.OPENAI_TEMPERATURE,
             )
         except Exception as e:
@@ -671,43 +714,45 @@ class AIEngine:
         self, db: AsyncSession, conversation: Conversation, ai_text: str
     ) -> dict:
         """
-        Dùng AI để trích xuất thông tin đơn hàng từ hội thoại
+        Trích xuất thông tin đơn hàng cục bộ bằng Regex (0 token AI, nhanh tức thì).
         """
-        # Kiểm tra cấu hình key trước
-        if not settings.is_openai_configured:
-            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
-        history = await self._build_conversation_history(db, conversation)
-
-        extract_prompt = """Từ lịch sử hội thoại, hãy trích xuất thông tin đơn hàng và trả về JSON:
-{
-  "customer_name": "...",
-  "customer_phone": "...",
-  "customer_address": "...",
-  "items": [
-    {"product_name": "...", "color": "...", "size": "...", "quantity": 1, "price": 0}
-  ],
-  "total_amount": 0,
-  "shipping_fee": 0,
-  "notes": "..."
-}
-Nếu thiếu trường nào thì để null. Chỉ trả về JSON, không giải thích."""
-
-        messages = [{"role": "system", "content": extract_prompt}]
-        messages.extend(history)
-
-        try:
-            raw, _ = await self._chat_with_fallback(
-                messages=messages,
-                max_tokens=500,
-                temperature=0,
-                json_mode=True,
+        stmt = (
+            select(Message.content)
+            .where(
+                Message.conversation_id == conversation.id,
+                Message.sender == MessageSender.CUSTOMER,
             )
-            if raw.startswith("```"):
-                raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
-            return json.loads(raw)
-        except Exception as e:
-            logger.error(f"extract_order_data error: {e}")
-            return {}
+            .order_by(Message.created_at.desc())
+            .limit(10)
+        )
+        cust_texts = [t for t in (await db.execute(stmt)).scalars().all() if t]
+
+        phone = conversation.customer_phone
+        if not phone:
+            for t in cust_texts:
+                clean = re.sub(r"https?://\S+", " ", t)
+                m = re.search(self.REAL_PHONE_PATTERN, clean) or re.search(self.PHONE_PATTERN, clean)
+                if m:
+                    phone = re.sub(r"[\s\-\.]", "", m.group(0))
+                    break
+
+        address = conversation.customer_address
+        if not address:
+            for t in cust_texts:
+                low = t.lower()
+                if any(kw in low for kw in self.ADDR_KEYWORDS) and not low.startswith("[quảng cáo"):
+                    address = t.strip()[:400]
+                    break
+
+        return {
+            "customer_name": conversation.customer_name or "Khách hàng",
+            "customer_phone": phone,
+            "customer_address": address,
+            "items": [],
+            "total_amount": 0,
+            "shipping_fee": 0,
+            "notes": (ai_text or "")[:200] if ai_text else "",
+        }
 
     def _escalate_message(self, lang: Language) -> str:
         if lang == Language.LAO:
@@ -787,18 +832,28 @@ Nếu thiếu trường nào thì để null. Chỉ trả về JSON, không gi�
             "📍 ກະລຸນາສົ່ງ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທ ເພື່ອນ້ອງຈັດສົ່ງໃຫ້ເດີ້ເຈົ້າ 🙏"
         )
 
-    async def test_connection(self) -> dict:
-        """Kiểm tra kết nối OpenAI / Gateway (tự chuyển model dự phòng nếu model chính lỗi)"""
+    async def test_connection(self, force: bool = False) -> dict:
+        """Kiểm tra kết nối OpenAI / Gateway (cache 10 phút để không tốn token thừa)"""
+        import time
+        keys = settings.get_openai_api_keys()
+        if not keys:
+            return {"success": False, "message": "❌ Chưa cấu hình OPENAI_API_KEY"}
+        cache_key = (keys[0], settings.OPENAI_MODEL, settings.OPENAI_BASE_URL)
+        cached = getattr(self, "_conn_test_cache", None)
+        if not force and cached and cached[0] == cache_key and (time.monotonic() - cached[1]) < 600.0:
+            return dict(cached[2])
         try:
             _, used_model = await self._chat_with_fallback(
-                messages=[{"role": "user", "content": "Xin chào"}],
-                max_tokens=10,
+                messages=[{"role": "user", "content": "ok"}],
+                max_tokens=2,
                 temperature=0,
             )
-            return {
+            res = {
                 "success": True,
                 "message": f"✅ OpenAI kết nối thành công (model: {used_model})",
             }
+            self._conn_test_cache = (cache_key, time.monotonic(), res)
+            return res
         except Exception as e:
             return {"success": False, "message": f"❌ OpenAI lỗi: {str(e)}"}
 

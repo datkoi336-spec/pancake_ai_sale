@@ -77,6 +77,10 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         if "sqlite" in ASYNC_DATABASE_URL:
+            if ":memory:" not in ASYNC_DATABASE_URL:
+                await conn.execute(text("PRAGMA journal_mode=WAL"))
+                await conn.execute(text("PRAGMA synchronous=NORMAL"))
+                await conn.execute(text("PRAGMA busy_timeout=15000"))
             res = await conn.execute(text("PRAGMA table_info(products)"))
             cols = {row[1] for row in res.fetchall()}
             if "code" not in cols:
@@ -90,6 +94,11 @@ async def init_db():
                 await conn.execute(text("ALTER TABLE conversations ADD COLUMN last_followup_at DATETIME"))
             if "first_customer_message_at" not in conv_cols:
                 await conn.execute(text("ALTER TABLE conversations ADD COLUMN first_customer_message_at DATETIME"))
+
+            order_res = await conn.execute(text("PRAGMA table_info(orders)"))
+            order_cols = {row[1] for row in order_res.fetchall()}
+            if "product_code" not in order_cols:
+                await conn.execute(text("ALTER TABLE orders ADD COLUMN product_code VARCHAR(100)"))
     logger.info("✅ Database initialized")
 
 
