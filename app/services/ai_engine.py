@@ -65,7 +65,7 @@ SYSTEM_PROMPT_LAO = """ທ່ານແມ່ນພະນັກງານຂາຍ
 ກົດລະບຽບ:
 - ຕອບເປັນພາສາລາວເທົ່ານັ້ນ (ຫ້າມພາສາຫວຽດ), ສຸພາບ, ສັ້ນ, ກົງຄຳຖາມ.
 - ຕອບກົງຈຸດສິນຄ້າທີ່ລູກຄ້າຖາມ, ເນັ້ນຈຸດເດັ່ນ/ຄຸນນະພາບ/ໂປຣໂມຊັ່ນ (ສົ່ງຟຣີ, ເກັບປາຍທາງ, ກວດເຄື່ອງກ່ອນຈ່າຍ) ແລະ ກະຕຸ້ນໃຫ້ລູກຄ້າຕັດສິນໃຈສັ່ງຊື້ຢ່າງເປັນທຳມະຊາດ.
-- ອີງໃສ່ຂໍ້ມູນສິນຄ້າໃນລະບົບ ຫຼື ລາຄາທີ່ແຈ້ງໃນແຊັດເທົ່ານັ້ນ. **ຫ້າມເດົາ/ສ້າງ/ຫຼຸດລາຄາເອງ!** ບໍ່ຮູ້ລາຄາ → [ESCALATE].
+- ອີງໃສ່ຂໍ້ມູນສິນຄ້າໃນລະບົບ ຫຼື ລາຄາທີ່ແຈ້ງໃນແຊັດເທົ່ານັ້ນ. **ຫ້າມເດົາ/ສ້າງ/ຫຼຸດລາຄາເອງ ແລະ ຫ້າມເອົາຊື່/ລາຄາສິນຄ້າອື່ນມາຕອບແທນເດັດຂາດ!** ບໍ່ຮູ້ຊັດເຈນ → [ESCALATE].
 - ຈື່ສະຖານະລູກຄ້າ (ສິນຄ້າ, ລາຄາ, ສີ, ຂະໜາດ, ຈຳນວນ, ທີ່ຢູ່, ເບີໂທ) ຫ້າມຖາມຊ້ຳ.
 - ຖ້າທັກທາຍຍັງບໍ່ມີສິນຄ້າ → ທັກທາຍສັ້ນໆ ຖາມຊື່/ລະຫັດ/ຮູບສິນຄ້າ (ຫ້າມເດົາຊື່ສິນຄ້າ).
 - ຖາມເລື່ອງຈັດສົ່ງ/COD/ຄ່າສົ່ງ/ບໍລິສັດຂົນສົ່ງ → ຢືນຢັນສົ່ງໄດ້ ພ້ອມແຈ້ງ: "ມີເກັບປາຍທາງ ແລະ ຟຮີຄ່າສົ່ງເຈົ້າ ( ບໍລິສັດ ຢູນິເທວ, ອານຸສິດ ແລະ ຮຸ່ງອາລຸນ ) ໂດຍ ໃຫ້ນ້ອງຂໍເບີໂທຂອງລູກຄ້າ ບ້ານ ເມືອງ ແຂວງ ແດ່ເດີເຈົ້າ💛".
@@ -289,9 +289,9 @@ class AIEngine:
         text_lower = text.lower()
         return any(kw in text_lower for kw in ESCALATE_KEYWORDS)
 
-    # Regex tìm SĐT (hỗ trợ Lào 020/030/+856/8 số viết liền chữ Lào và VN)
+    # Regex tìm SĐT (hỗ trợ Lào 020/030/+856/8 số viết liền như 57744734 và VN)
     PHONE_PATTERN = r'(?<!\d)(?:(?:\+?856|0)\s*[235789][\d\s\-\.]{6,11}\d|\d{8,11})(?!\d)'
-    REAL_PHONE_PATTERN = r'(?<!\d)(?:\+?856[\s\-\.]*|0)(?:20|30|[35789]\d)[\s\-\.]?\d{3,4}[\s\-\.]?\d{3,5}(?!\d)'
+    REAL_PHONE_PATTERN = r'(?<!\d)(?:(?:\+?856[\s\-\.]*|0)(?:20|30|[35789]\d)[\s\-\.]?\d{3,4}[\s\-\.]?\d{3,5}|[2579]\d{7}|20\d{8}|30\d{7})(?!\d)'
 
     @classmethod
     def has_real_phone(cls, text: str) -> bool:
@@ -359,7 +359,7 @@ class AIEngine:
         return False
 
     async def _build_product_context(self, db: AsyncSession, query: str = "") -> str:
-        """Lấy danh mục sản phẩm gọn nhẹ (cache 60s): chi tiết tối đa 3 SP khớp từ khóa, còn lại 1 dòng/SP."""
+        """Lấy đúng sản phẩm khớp từ khóa (cache 60s), KHÔNG đổ bừa sản phẩm khác gây báo giá nhầm."""
         import time
         now_ts = time.monotonic()
         cached_ts, cached_products = getattr(self, "_products_obj_cache", (0.0, None))
@@ -369,7 +369,6 @@ class AIEngine:
                 select(Product)
                 .options(selectinload(Product.variants))
                 .where(Product.is_active == True)
-                .limit(20)
             )
             result = await db.execute(stmt)
             cached_products = result.scalars().all()
@@ -379,18 +378,36 @@ class AIEngine:
             return "⚠️ Chưa có dữ liệu sản phẩm."
 
         q_low = (query or "").lower().strip()
-        q_tokens = [t for t in re.split(r"\s+", q_low) if len(t) >= 2]
-        detailed_count = 0
-        lines = ["=== SẢN PHẨM ==="]
+        q_tokens = [t for t in re.split(r"[^\w\u0E80-\u0EFF]+", q_low) if len(t) >= 2]
+        scored: list[tuple[int, Product]] = []
         for p in cached_products:
-            hay = f"{p.code or ''} {p.name or ''} {p.description or ''}".lower()
-            is_match = bool(q_tokens and any(t in hay for t in q_tokens))
-            if is_match and detailed_count < 3:
-                lines.append(p.to_knowledge_text())
-                detailed_count += 1
-            else:
-                code_part = f"[{p.code}] " if p.code else ""
-                lines.append(f"- {code_part}{p.name}: {p.price:,.0f} VNĐ")
+            code_low = (p.code or "").lower()
+            name_low = (p.name or "").lower()
+            desc_low = (p.description or "").lower()
+            score = 0
+            for t in q_tokens:
+                if code_low and t == code_low:
+                    score += 10
+                elif code_low and t in code_low:
+                    score += 5
+                if name_low and t in name_low:
+                    score += 3
+                if desc_low and t in desc_low:
+                    score += 1
+            if score > 0:
+                scored.append((score, p))
+
+        if not scored:
+            return (
+                "⚠️ Không tìm thấy mã sản phẩm khớp trực tiếp trong bài viết/tin nhắn này. "
+                "TUYỆT ĐỐI KHÔNG tự lấy tên hoặc giá sản phẩm khác trong shop để báo giá cho khách! "
+                "Nếu không chắc sản phẩm hoặc giá → trả về [ESCALATE] để nhân viên xử lý."
+            )
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        lines = ["=== SẢN PHẨM KHỚP TỪ KHÓA ==="]
+        for _, p in scored[:4]:
+            lines.append(p.to_knowledge_text())
         return "\n".join(lines)
 
     @staticmethod
@@ -653,7 +670,11 @@ class AIEngine:
                 h["content"] for h in history
                 if (h.get("content") or "").startswith("[Quảng cáo/Đính kèm]:")
             )
-            product_ctx = await self._build_product_context(db, f"{new_message} {ad_hint}".strip())
+            recent_asst = " ".join(
+                h["content"] for h in history[-2:]
+                if h.get("role") == "assistant" and h.get("content")
+            )
+            product_ctx = await self._build_product_context(db, f"{new_message} {ad_hint} {recent_asst}".strip())
             context_blocks.append(product_ctx)
         if customer_ctx:
             context_blocks.append(f"=== TRẠNG THÁI KHÁCH ===\n{customer_ctx}")

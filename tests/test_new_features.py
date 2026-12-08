@@ -1489,3 +1489,30 @@ async def test_polling_after_restart_and_followup_never_replies_to_old_customer_
         # Tuyệt đối KHÔNG được gọi AI trả lời lại tin nhắn cũ của khách!
         for call in mock_proc.await_args_list:
             assert call.kwargs.get("sender_type") != "customer"
+
+
+@pytest.mark.asyncio
+async def test_no_wrong_product_quote_and_8digit_lao_phone(db_session):
+    from app.services.ai_engine import AIEngine
+    from app.models.product import Product
+
+    db_session.add_all([
+        Product(code="BANBONY", name="Đồng hồ BANBONY", price=449000, is_active=True),
+        Product(code="H37", name="Bàn là hơi nước cầm tay", price=699000, is_active=True),
+    ])
+    await db_session.commit()
+
+    eng = AIEngine()
+    # 1. SĐT Lào 8 số viết liền không có số 0 ở đầu (VD: 57744734) + địa chỉ phải nhận diện đủ
+    assert eng.has_real_phone("57744734") is True
+    assert eng.has_phone_and_address(["ແຂວງຫຼວງນໍ້າທາ\nອານຸສິດບ້ານຂອນ\n57744734"]) is True
+
+    # 2. Khi khách gửi ảnh/hỏi bàn ủi hơi nước, tuyệt đối không đổ nhầm Đồng hồ BANBONY vào prompt
+    ctx_unknown = await eng._build_product_context(db_session, "ບໍ່ມີຊື່ສິນຄ້າ")
+    assert "BANBONY" not in ctx_unknown
+    assert "TUYỆT ĐỐI KHÔNG" in ctx_unknown
+
+    # 3. Khi khớp đúng từ khóa "bàn là" hoặc "H37" thì chỉ đưa đúng Bàn là hơi nước
+    ctx_iron = await eng._build_product_context(db_session, "H37 bàn là hơi nước")
+    assert "H37" in ctx_iron
+    assert "BANBONY" not in ctx_iron

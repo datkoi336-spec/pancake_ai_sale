@@ -1,9 +1,9 @@
 {
-  "version": "1.1.4",
-  "released_at": "2026-12-08T09:40:51.529502+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.4/pancake_ai_sale-v1.1.4.zip",
-  "sha256": "6b203561480d8520898c1ae9c05ca76e215236b8296be07cbfa90d0af85144b9",
-  "signature": "LBm2qQPYoe6uqm-UXHd67MPQUTRk_hQ9rHrWvDB3xiWDsfhHvRVXRCxC5E9C_heC3if03Hyy_XJgXXszCNRaBQ",
-  "changelog": "Toi uu giam 50-70% token AI (cat Xin chao thua, trich xuat don Regex 0-token, FAQ tieng Lao 0-token), phan hoi <=3s cho 5+ khach cung luc (SQLite WAL, Semaphore 8, polling 3s), chan AI nhan lai tin cu sau restart/Follow-up, bieu do cot ma da chot don chinh xac 100%, bo icon SVG hien dai",
+  "version": "1.1.5",
+  "released_at": "2026-12-08T10:11:53.784478+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.5/pancake_ai_sale-v1.1.5.zip",
+  "sha256": "dd69d1589b7ca0790e50a96fc592734abbb2a8633c46164c69ad73f0135f70f6",
+  "signature": "9AJYbgJWOXr_d3qv7YiPjNZp51aSvP8H5u7394tG1tehfy7mxMaqwX2LluCbY9xctUdK2q8NnMKDAzlbdHAJCQ",
+  "changelog": "Sua triet de loi bao gia nham san pham khac (chi lay dung SP khop tu khoa/ma, cam AI doan gia), nhan dien chuan SDT Lao 8 so viet lien (VD: 57744734) de dung nhan khi khach da gui du thong tin",
   "min_updater_version": "1.0.0"
 }
