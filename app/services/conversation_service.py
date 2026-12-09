@@ -751,24 +751,53 @@ class ConversationService:
                 if transcript:
                     logger.info(f"🎙️ STT ghi âm ({pancake_conversation_id}): {transcript[:120]}")
                     msg.content = f"[Ghi âm]: {transcript}"
+
+                    # Nếu trong ghi âm khách đọc đủ SĐT + địa chỉ → chốt đơn im lặng ngay
+                    if ai_engine.has_phone_and_address([transcript] + cust_msgs):
+                        order_data = await ai_engine._extract_order_data(db, conv, transcript)
+                        await self._handle_order_confirmed(
+                            db, conv, order_data or {}, lang, product_code=product_code
+                        )
+                        msg.processed = True
+                        await db.commit()
+                        logger.info(f"🛑 Khách đọc đủ SĐT + địa chỉ qua ghi âm ở {pancake_conversation_id} → chốt đơn im lặng")
+                        return
+
                     ai_res = await ai_engine.generate_reply(
                         db=db,
                         conversation=conv,
                         new_message=transcript,
                         matched_product=matched_product,
                     )
-                    reply_text = ai_res.get("reply") or ""
-                    audio_reply = reply_text or (
-                        "ຂໍໂທດເຈົ້າ ນ້ອງຟັງສຽງບໍ່ຄ່ອຍຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍສົ່ງຂໍ້ຄວາມສຽງໃໝ່ ຫຼື ພິມເປັນຂໍ້ຄວາມໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
-                    )
+                    if ai_res.get("is_order_confirmed"):
+                        await self._handle_order_confirmed(
+                            db, conv, ai_res.get("order_data") or {}, lang, product_code=product_code
+                        )
+                        msg.processed = True
+                        await db.commit()
+                        return
+                    reply_text = (ai_res.get("reply") or "").strip()
+                    if not reply_text and ai_res.get("is_escalate"):
+                        await staff_control.escalate_to_staff(
+                            db, pancake_conversation_id, "AI không xử lý được ghi âm → chuyển nhân viên"
+                        )
+                        msg.processed = True
+                        await db.commit()
+                        return
+                    audio_reply = reply_text
                 else:
                     audio_reply = (
                         "ຂໍໂທດເຈົ້າ ນ້ອງຟັງສຽງບໍ່ຄ່ອຍຊັດເຈນ ລົບກວນລູກຄ້າຊ່ວຍສົ່ງຂໍ້ຄວາມສຽງໃໝ່ ຫຼື ພິມເປັນຂໍ້ຄວາມໃຫ້ນ້ອງແດ່ເດີເຈົ້າ 🙏"
                     )
 
+                if not audio_reply or await self._did_staff_intervene_meanwhile(db, conv, msg):
+                    msg.processed = True
+                    await db.commit()
+                    return
+
                 try:
                     await pancake_inbox.send_message(pancake_conversation_id, audio_reply)
-                    await staff_control.record_ai_sent(pancake_conversation_id)
+                    await staff_control.record_ai_sent(pancake_conversation_id, sent_texts=[audio_reply])
                     await self.save_message(db, conv, MessageSender.AI, audio_reply)
                     msg.processed = True
                     await db.commit()

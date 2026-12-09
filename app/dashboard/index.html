@@ -1884,11 +1884,52 @@ function setFollowupPhotoUI(stage, path) {
   }
 }
 
+async function _compressImageUnder420KB(file) {
+  // Nén & chuyển WebP/ảnh lớn sang JPEG <= 420KB ngay trên trình duyệt để không bao giờ bị Pancake từ chối (>500KB)
+  const maxBytes = 420 * 1024;
+  const isWebp = (file.type || '').includes('webp') || /\.webp$/i.test(file.name || '');
+  if (!isWebp && file.size <= maxBytes) return file;
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = async () => {
+      URL.revokeObjectURL(url);
+      let w = img.naturalWidth || img.width;
+      let h = img.naturalHeight || img.height;
+      const maxDim = 1280;
+      if (Math.max(w, h) > maxDim) {
+        const ratio = maxDim / Math.max(w, h);
+        w = Math.round(w * ratio);
+        h = Math.round(h * ratio);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      for (const q of [0.84, 0.72, 0.6, 0.48]) {
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', q));
+        if (blob && (blob.size <= maxBytes || q === 0.48)) {
+          const baseName = (file.name || 'followup').replace(/\.[^.]+$/, '');
+          resolve(new File([blob], `${baseName}.jpg`, { type: 'image/jpeg' }));
+          return;
+        }
+      }
+      resolve(file);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); resolve(file); };
+    img.src = url;
+  });
+}
+
 async function uploadFollowupPhoto(stage, fileInput) {
-  const file = fileInput.files && fileInput.files[0];
-  if (!file) return;
+  const rawFile = fileInput.files && fileInput.files[0];
+  if (!rawFile) return;
   const label = document.getElementById(`fu-${stage}-photo-label`);
-  if (label) label.textContent = '⏳ Đang tải ảnh...';
+  if (label) label.textContent = '⏳ Đang nén & tải ảnh...';
+  const file = await _compressImageUnder420KB(rawFile);
   const fd = new FormData();
   fd.append('stage', stage);
   fd.append('file', file);

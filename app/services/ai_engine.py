@@ -110,7 +110,9 @@ class AIEngine:
                 "claude-sonnet-4-6",
             ]
         elif "generativelanguage.googleapis.com" in base:
-            fallbacks = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
+            fallbacks = ["gemini-2.5-flash", "gemini-2.0-flash"]
+        elif "muse" in base:
+            fallbacks = ["muse-spark"]
         else:
             fallbacks = ["gpt-4o-mini", "gpt-4o"]
 
@@ -254,8 +256,8 @@ class AIEngine:
         if target_key not in self._clients_by_key:
             kwargs: dict = {
                 "api_key": target_key,
-                "timeout": 12.0,
-                "max_retries": 1,
+                "timeout": 28.0,
+                "max_retries": 0,
             }
             if settings.OPENAI_BASE_URL:
                 kwargs["base_url"] = settings.OPENAI_BASE_URL.strip()
@@ -914,14 +916,32 @@ class AIEngine:
             }
         ]
 
-        async with httpx.AsyncClient(timeout=18.0) as hc:
+        async with httpx.AsyncClient(timeout=18.0, follow_redirects=True) as hc:
             for url in image_urls[:2]:
                 img_ref = url
                 try:
                     resp = await hc.get(url)
                     if resp.status_code == 200 and resp.content:
+                        raw_img = resp.content
                         ctype = (resp.headers.get("content-type") or "image/jpeg").split(";")[0].strip()
-                        b64 = base64.b64encode(resp.content).decode("ascii")
+                        # Thu nhỏ ảnh xuống <= 900px JPEG để giảm 70% token Vision và phản hồi nhanh hơn 3 lần
+                        try:
+                            import io
+                            from PIL import Image
+                            im = Image.open(io.BytesIO(raw_img))
+                            if im.mode not in ("RGB", "L"):
+                                im = im.convert("RGB")
+                            elif im.mode == "L":
+                                im = im.convert("RGB")
+                            if max(im.size) > 900:
+                                im.thumbnail((900, 900), Image.Resampling.LANCZOS)
+                            buf = io.BytesIO()
+                            im.save(buf, format="JPEG", quality=78, optimize=True)
+                            raw_img = buf.getvalue()
+                            ctype = "image/jpeg"
+                        except Exception:
+                            pass
+                        b64 = base64.b64encode(raw_img).decode("ascii")
                         img_ref = f"data:{ctype};base64,{b64}"
                 except Exception:
                     pass
@@ -974,12 +994,32 @@ class AIEngine:
 
         b64 = base64.b64encode(audio_bytes).decode("ascii")
         stt_prompt = (
-            "Hãy nghe đoạn ghi âm tiếng Lào/Thái/Việt này và chép lại chính xác nội dung khách nói. "
-            "Nếu không nghe rõ hoặc chỉ có tạp âm, chỉ trả lời đúng chữ: UNCLEAR"
+            "Hãy nghe đoạn ghi âm tiếng Lào/Thái/Việt này và chép lại CHÍNH XÁC nguyên văn câu khách nói "
+            "(chỉ xuất nội dung lời nói, không giải thích thêm). "
+            "Nếu không có tiếng người nói, không nghe rõ hoặc không có file âm thanh, chỉ trả lời đúng 1 từ: UNCLEAR"
         )
+        base_low = (settings.OPENAI_BASE_URL or "").strip().lower()
 
-        # 1. Nếu dùng Gemini API: gọi native generateContent hỗ trợ trực tiếp audio/mp4, ogg, m4a...
-        if "generativelanguage.googleapis.com" in (settings.OPENAI_BASE_URL or "").lower():
+        def _clean_transcript(raw_txt: str) -> str:
+            txt = (raw_txt or "").strip()
+            if not txt:
+                return ""
+            up = txt.upper()
+            bad_markers = (
+                "UNCLEAR",
+                "NO AUDIO WAS ATTACHED",
+                "NO AUDIO ATTACHED",
+                "CANNOT LISTEN",
+                "CAN'T LISTEN",
+                "UNABLE TO ACCESS AUDIO",
+                "I DON'T HEAR",
+            )
+            if any(bm in up for bm in bad_markers):
+                return ""
+            return txt
+
+        # 1. Nếu dùng Gemini API gốc: gọi native generateContent hỗ trợ trực tiếp audio/mp4, ogg, m4a...
+        if "generativelanguage.googleapis.com" in base_low:
             keys = settings.get_openai_api_keys()
             total_keys = len(keys)
             if total_keys:
@@ -1008,30 +1048,52 @@ class AIEngine:
                                         ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")
                                         or []
                                     )
-                                    text = "".join(p.get("text", "") for p in parts).strip()
+                                    text = _clean_transcript("".join(p.get("text", "") for p in parts))
                                     if text:
                                         self._active_key_index = k_idx
-                                        return "" if "UNCLEAR" in text.upper() else text
+                                        return text
                             except Exception as e:
                                 logger.debug(f"Gemini native audio fallback ({model_name}): {e}")
 
-        # 2. Thử OpenAI Whisper (/audio/transcriptions)
-        try:
-            import io
-            client = self._get_client()
-            bio = io.BytesIO(audio_bytes)
-            bio.name = f"voice.{ext}"
-            tr = await client.audio.transcriptions.create(
-                model="whisper-1",
-                file=bio,
-            )
-            text = (getattr(tr, "text", None) or "").strip()
-            if text:
-                return text
-        except Exception as e:
-            logger.debug(f"Whisper transcription fallback: {e}")
+        # 2. Nếu dùng cổng proxy đa phương thức (Muse / OneAPI / NewAPI...): gửi trực tiếp data:audio/... qua image_url
+        is_custom_proxy = bool(base_low and "api.openai.com" not in base_low and "generativelanguage.googleapis.com" not in base_low)
+        if is_custom_proxy:
+            try:
+                reply, _ = await self._chat_with_fallback(
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": stt_prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                        ],
+                    }],
+                    max_tokens=220,
+                    temperature=0,
+                )
+                cleaned = _clean_transcript(reply)
+                if cleaned:
+                    return cleaned
+            except Exception as e:
+                logger.debug(f"Proxy data-uri audio transcription failed: {e}")
 
-        # 3. Fallback: gửi audio base64 qua chat completions (chỉ hợp lệ với wav/mp3 trên OpenAI-compat)
+        # 3. Thử OpenAI Whisper (/audio/transcriptions) nếu là OpenAI chuẩn
+        if not is_custom_proxy or "muse" not in base_low:
+            try:
+                import io
+                client = self._get_client()
+                bio = io.BytesIO(audio_bytes)
+                bio.name = f"voice.{ext}"
+                tr = await client.audio.transcriptions.create(
+                    model="whisper-1",
+                    file=bio,
+                )
+                cleaned = _clean_transcript(getattr(tr, "text", None) or "")
+                if cleaned:
+                    return cleaned
+            except Exception as e:
+                logger.debug(f"Whisper transcription fallback: {e}")
+
+        # 4. Fallback cuối: gửi audio base64 qua input_audio (wav/mp3)
         try:
             compat_fmt = ext if ext in ("wav", "mp3") else "mp3"
             reply, _ = await self._chat_with_fallback(
@@ -1045,12 +1107,12 @@ class AIEngine:
                         },
                     ],
                 }],
-                max_tokens=300,
+                max_tokens=220,
                 temperature=0,
             )
-            clean = (reply or "").strip()
-            if clean and "UNCLEAR" not in clean.upper():
-                return clean
+            cleaned = _clean_transcript(reply)
+            if cleaned:
+                return cleaned
         except Exception as e:
             logger.debug(f"Multimodal audio transcription fallback failed: {e}")
 

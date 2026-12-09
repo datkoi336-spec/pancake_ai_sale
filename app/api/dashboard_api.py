@@ -894,9 +894,9 @@ async def upload_followup_photo(
     if not content:
         raise HTTPException(status_code=400, detail="File ảnh trống")
 
-    ext = os.path.splitext(file.filename or "image.jpg")[1].lower()
-    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
-        ext = ".jpg"
+    # Tự động chuyển WebP / nén ảnh > 450KB xuống JPEG <= 450KB để không vượt giới hạn 500KB của Pancake
+    norm_bytes, norm_ext, _ = pancake_inbox._prepare_image_for_pancake(content, file.filename or "image.jpg")
+    ext = f".{norm_ext}"
 
     root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     data_dir = os.path.join(root_dir, "data")
@@ -904,7 +904,7 @@ async def upload_followup_photo(
     rel_path = os.path.join("data", f"followup_{clean_stage}{ext}")
     abs_path = os.path.join(root_dir, rel_path)
     with open(abs_path, "wb") as f:
-        f.write(content)
+        f.write(norm_bytes)
 
     key = f"followup_{clean_stage}_photo"
     norm_path = rel_path.replace("\\", "/")

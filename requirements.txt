@@ -33,3 +33,4 @@ pytest-cov==6.0.0
 # CSV/Excel import & Ed25519 license verification
 openpyxl==3.1.5
 cryptography==50.0.2
+Pillow>=10.0.0

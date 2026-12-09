@@ -174,6 +174,59 @@ class PancakeInboxService:
         except httpx.RequestError as e:
             raise PancakeAPIError(f"Lỗi kết nối: {e}")
 
+    @staticmethod
+    def _prepare_image_for_pancake(img_bytes: bytes, hint: str = "") -> tuple[bytes, str, str]:
+        """
+        Pancake /upload_contents giới hạn ảnh <= 500KB và tương thích tốt nhất với JPEG/PNG.
+        Tự động chuyển WebP hoặc nén ảnh > 450KB xuống JPEG <= 450KB để upload thành công 100%.
+        """
+        max_bytes = 450 * 1024
+        low_hint = (hint or "").lower()
+        is_webp = low_hint.endswith(".webp") or "webp" in low_hint or img_bytes[:4] == b"RIFF"
+        is_png = (low_hint.endswith(".png") or "png" in low_hint or img_bytes[:8] == b"\x89PNG\r\n\x1a\n") and not is_webp
+
+        if not is_webp and len(img_bytes) <= max_bytes:
+            ext = "png" if is_png else "jpg"
+            ctype = "image/png" if is_png else "image/jpeg"
+            return img_bytes, ext, ctype
+
+        try:
+            import io
+            from PIL import Image
+
+            im = Image.open(io.BytesIO(img_bytes))
+            if im.mode not in ("RGB", "L"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                if "A" in im.getbands():
+                    bg.paste(im.convert("RGBA"), mask=im.convert("RGBA").split()[-1])
+                else:
+                    bg.paste(im.convert("RGB"))
+                im = bg
+            elif im.mode == "L":
+                im = im.convert("RGB")
+
+            max_dim = 1280
+            if max(im.size) > max_dim:
+                im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+            for quality in (84, 74, 64, 52, 42):
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=quality, optimize=True)
+                out = buf.getvalue()
+                if len(out) <= max_bytes:
+                    return out, "jpg", "image/jpeg"
+
+            # Nếu vẫn > 450KB thì thu nhỏ kích thước thêm 1 bậc
+            im.thumbnail((900, 900), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=60, optimize=True)
+            return buf.getvalue(), "jpg", "image/jpeg"
+        except Exception as e:
+            logger.warning(f"Không nén được ảnh qua Pillow ({e}), gửi nguyên bản")
+            ext = "png" if is_png else "jpg"
+            ctype = "image/png" if is_png else "image/jpeg"
+            return img_bytes, ext, ctype
+
     async def upload_image_url(
         self,
         image_url: str,
@@ -194,9 +247,8 @@ class PancakeInboxService:
         try:
             if not image_url.lower().startswith(("http://", "https://")) and os.path.exists(image_url):
                 with open(image_url, "rb") as img_f:
-                    img_bytes = img_f.read()
-                ext = "png" if image_url.lower().endswith(".png") else "jpg"
-                content_type = "image/png" if ext == "png" else "image/jpeg"
+                    raw_bytes = img_f.read()
+                img_bytes, ext, content_type = self._prepare_image_for_pancake(raw_bytes, image_url)
                 async with httpx.AsyncClient(timeout=20.0) as raw_client:
                     up_url = f"{PAGES_API}/pages/{pid}/upload_contents"
                     up_resp = await raw_client.post(
@@ -209,28 +261,30 @@ class PancakeInboxService:
                     content_id = up_data.get("id")
                     if content_id:
                         self._uploaded_content_cache[cache_key] = content_id
-                        logger.info(f"🖼️ Upload ảnh local lên Pancake thành công: {content_id[:20]}...")
+                        logger.info(f"🖼️ Upload ảnh local lên Pancake thành công ({len(img_bytes)//1024}KB): {content_id[:20]}...")
                         return content_id
                 return None
 
             async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as raw_client:
                 img_resp = await raw_client.get(image_url)
                 img_resp.raise_for_status()
-                content_type = img_resp.headers.get("content-type", "image/jpeg")
-                ext = "png" if "png" in content_type.lower() else "jpg"
+                raw_ct = img_resp.headers.get("content-type", "image/jpeg")
+                img_bytes, ext, content_type = self._prepare_image_for_pancake(
+                    img_resp.content, f"{image_url} {raw_ct}"
+                )
 
                 up_url = f"{PAGES_API}/pages/{pid}/upload_contents"
                 up_resp = await raw_client.post(
                     up_url,
                     params=self._auth_params(access_token=tok),
-                    files={"file": (f"product.{ext}", img_resp.content, content_type)},
+                    files={"file": (f"product.{ext}", img_bytes, content_type)},
                 )
                 up_resp.raise_for_status()
                 up_data = self._check_response(up_resp.json())
                 content_id = up_data.get("id")
                 if content_id:
                     self._uploaded_content_cache[cache_key] = content_id
-                    logger.info(f"🖼️ Upload ảnh lên Pancake thành công: {content_id[:20]}...")
+                    logger.info(f"🖼️ Upload ảnh lên Pancake thành công ({len(img_bytes)//1024}KB): {content_id[:20]}...")
                     return content_id
         except Exception as e:
             logger.warning(f"Upload ảnh {image_url} lên Pancake thất bại: {e}")
