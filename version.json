@@ -1,9 +1,9 @@
 {
-  "version": "1.1.7",
-  "released_at": "2026-12-09T16:09:32.919587+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.7/pancake_ai_sale-v1.1.7.zip",
-  "sha256": "4892af692c3b7ec9c5f89fdee26af8e9f0d004568e1392316b99f2ec03342f49",
-  "signature": "dr90aw7brrq02jYHhYblR8ny5VjjSISBnePxainJHzp8tbfrg1y7GLrJ5f8bHT6UzD-22C_c5v96fQDNXfVnBA",
-  "changelog": "Tu dong nen & chuyen WebP/anh >500KB sang JPEG <=450KB khi gui Pancake (sua Moc 3 khong gui anh), sua doc anh Vision OCR & nghe giong noi (Voice STT) tren cong Muse AI (giam kich thuoc anh <=900px, timeout 28s, ho tro data:audio/...), chot don im lang khi khach doc SDT+dia chi qua ghi am",
+  "version": "1.1.8",
+  "released_at": "2026-12-09T16:58:41.234266+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.8/pancake_ai_sale-v1.1.8.zip",
+  "sha256": "70c311d6a841b971b59f21c4fd73b2f5d0d8e28f9feed8a8a810585bf3590925",
+  "signature": "J0CzqnNk5kzRDWT3kMz_pcHa9X-kigJ7WMreppsCxugUQ8n-BA0Fwkb2_x-4TV69s0puWngITqK3Mt67JVaxCA",
+  "changelog": "Sua loi bot khong tra loi khi Card quang cao (Ad ID / post_attachments, VD: HP125) nam sau tin nhan khach hang, luu Ad Card dang SYSTEM truoc khi rep de khop dung ma SP va khong khoa nham AI",
   "min_updater_version": "1.0.0"
 }

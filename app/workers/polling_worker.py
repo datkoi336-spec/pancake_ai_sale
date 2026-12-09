@@ -40,6 +40,35 @@ def _set_bounded(store: OrderedDict, key: str, value, max_size: int = _MAX_CONV_
         store.popitem(last=False)
 
 
+def _is_ad_or_system_card(parsed: dict, raw_msg: dict) -> bool:
+    """Nhận diện Card quảng cáo (Ad ID / post_attachments) hoặc thông báo hệ thống trả lời quảng cáo để không coi nhầm là tin nhân viên."""
+    msg_content = (parsed.get("message") or "").strip()
+    low_c = msg_content.lower()
+    if (
+        "đã trả lời một quảng cáo" in low_c
+        or "replied to an ad" in low_c
+        or "ຕອບກັບໂຄສະນາ" in low_c
+    ):
+        return True
+    att_text = (parsed.get("attachment_text") or "").strip()
+    if not msg_content and att_text and isinstance(raw_msg, dict):
+        if raw_msg.get("ad_id") or raw_msg.get("post_attachments"):
+            return True
+        for att in (raw_msg.get("attachments") or []):
+            if not isinstance(att, dict):
+                continue
+            att_type = str(att.get("type") or "").strip().lower()
+            if (
+                att_type in ("post", "ad", "referral", "template", "replied_ad")
+                or bool(att.get("ad_id"))
+                or bool(att.get("post_attachments"))
+                or bool(att.get("description"))
+                or bool(att.get("caption"))
+            ):
+                return True
+    return False
+
+
 class PollingWorker:
     def __init__(self):
         self._running = False
@@ -244,10 +273,13 @@ class PollingWorker:
             if not can_send:
                 continue
 
-            # Bắt buộc tin nhắn cuối cùng trong hội thoại phải là của KHÁCH (nếu AI/nhân viên đã nhắn sau cùng thì KHÔNG rep)
+            # Bắt buộc tin nhắn cuối cùng trong hội thoại (không tính Ad Card SYSTEM) phải là của KHÁCH
             latest_stmt = (
                 select(Message)
-                .where(Message.conversation_id == conv.id)
+                .where(
+                    Message.conversation_id == conv.id,
+                    Message.sender != MessageSender.SYSTEM,
+                )
                 .order_by(Message.created_at.desc(), Message.id.desc())
                 .limit(1)
             )
@@ -384,47 +416,70 @@ class PollingWorker:
             ).scalars().all()
         )
 
-        # Kiểm tra xem tin nhắn CUỐI CÙNG trên Pancake có phải là của shop/AI/nhân viên (không phải khách) không
-        last_parsed = pancake_inbox.parse_webhook_payload({
-            "conversation": {"id": conv_id, "page_id": page_id},
-            "message": messages[-1],
-            "sender": messages[-1].get("sender") or messages[-1].get("from") or {},
-        })
-        last_msg_is_from_page = last_parsed.get("sender_type") != "customer"
-
-        last_index = len(messages) - 1
+        # Parse trước toàn bộ messages để xác định đúng tin nhắn thật cuối cùng (bỏ qua Ad Card / thông báo quảng cáo)
+        parsed_items = []
         for idx, msg in enumerate(messages):
             msg_id = str(msg.get("id", ""))
-            if not msg_id or msg_id in _processed_message_ids:
-                continue
-            if msg_id in existing_msg_ids:
-                _mark_processed_id(msg_id)
-                continue
-
-            # Parse payload
             parsed = pancake_inbox.parse_webhook_payload({
                 "conversation": {"id": conv_id, "page_id": page_id},
                 "message": msg,
                 "sender": msg.get("sender") or msg.get("from") or {},
             })
-
             msg_content = parsed.get("message") or ""
             att_text = parsed.get("attachment_text") or ""
+            is_ad_card = _is_ad_or_system_card(parsed, msg)
+            parsed_items.append((idx, msg, msg_id, parsed, msg_content, att_text, is_ad_card))
+
+        effective_last_index = len(messages) - 1
+        last_msg_is_from_page = True
+        for idx, _msg, _mid, parsed, msg_content, att_text, is_ad_card in reversed(parsed_items):
+            if not msg_content and not att_text:
+                continue
+            if is_ad_card:
+                continue
+            effective_last_index = idx
+            last_msg_is_from_page = parsed.get("sender_type") != "customer"
+            break
+
+        # Bước A: Lưu trước các Card quảng cáo (SYSTEM) vào DB để không khóa AI như nhân viên và có sẵn mã SP cho tin khách
+        for idx, msg, msg_id, parsed, msg_content, att_text, is_ad_card in parsed_items:
+            if not msg_id or msg_id in _processed_message_ids:
+                continue
+            if msg_id in existing_msg_ids:
+                _mark_processed_id(msg_id)
+                continue
+            if not msg_content and not att_text:
+                _mark_processed_id(msg_id)
+                continue
+            if is_ad_card:
+                saved_text = msg_content or f"[Quảng cáo/Đính kèm]: {att_text[:800]}"
+                saved_m = await conversation_service.save_message(
+                    db, conv, MessageSender.SYSTEM, saved_text,
+                    pancake_message_id=msg_id,
+                    raw_payload=msg,
+                )
+                saved_m.processed = True
+                await db.commit()
+                existing_msg_ids.add(msg_id)
+                _mark_processed_id(msg_id)
+
+        # Bước B: Xử lý các tin nhắn thật còn lại (dùng effective_last_index để Ad Card nằm cuối không che mất tin khách)
+        for idx, msg, msg_id, parsed, msg_content, att_text, is_ad_card in parsed_items:
+            if is_ad_card or not msg_id or msg_id in _processed_message_ids or msg_id in existing_msg_ids:
+                if msg_id and msg_id in existing_msg_ids:
+                    _mark_processed_id(msg_id)
+                continue
+
             if not msg_content and not att_text:
                 _mark_processed_id(msg_id)
                 continue
 
-            # Nếu tin nhắn chỉ có đính kèm quảng cáo (VD: DMT21/...), lưu nội dung đính kèm làm ngữ cảnh
             saved_text = msg_content or f"[Quảng cáo/Đính kèm]: {att_text[:800]}"
 
-            # Chỉ lưu lịch sử (KHÔNG kích hoạt AI rep) nếu:
-            # 1) đang sync lần đầu, HOẶC
-            # 2) là tin cũ nằm trước tin mới nhất trên hội thoại mới, HOẶC
-            # 3) tin cuối cùng trên Pancake ĐÃ LÀ của shop/AI/nhân viên (VD: vừa gửi Follow-up Mốc 1/2/3)
             is_historical_only = (
                 sync_only
-                or (is_new_conv and idx < last_index)
-                or (idx < last_index and last_msg_is_from_page)
+                or (is_new_conv and idx < effective_last_index)
+                or (idx < effective_last_index and last_msg_is_from_page)
             )
             if is_historical_only:
                 sender_enum = {

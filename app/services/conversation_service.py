@@ -193,7 +193,28 @@ class ConversationService:
                 customer_name=sender_name if sender_type == "customer" else None,
             )
 
-            # 2. Xác định sender enum
+            # 2. Xác định sender enum (nếu là Card quảng cáo / thông báo quảng cáo đến từ Page thì lưu là SYSTEM để không khóa AI)
+            low_msg = (message_text or "").lower()
+            raw_str = json.dumps(raw_payload, ensure_ascii=False) if isinstance(raw_payload, dict) else str(raw_payload or "")
+            is_ad_system = sender_type == "staff" and (
+                "đã trả lời một quảng cáo" in low_msg
+                or "replied to an ad" in low_msg
+                or "ຕອບກັບໂຄສະນາ" in low_msg
+                or (
+                    message_text.startswith("[Quảng cáo/Đính kèm]:")
+                    and ("ad_id" in raw_str or "post_attachments" in raw_str or '"type": "post"' in raw_str or '"type":"post"' in raw_str)
+                )
+            )
+            if is_ad_system:
+                msg = await self.save_message(
+                    db, conv, MessageSender.SYSTEM, message_text,
+                    pancake_message_id=pancake_message_id,
+                    raw_payload=raw_payload,
+                )
+                msg.processed = True
+                await db.commit()
+                return
+
             sender_enum = {
                 "customer": MessageSender.CUSTOMER,
                 "staff": MessageSender.STAFF,
@@ -258,11 +279,14 @@ class ConversationService:
             await db.refresh(msg)
             if msg.processed:
                 return
-            # Chỉ trả lời khi tin nhắn MỚI NHẤT trong hội thoại thực sự là của KHÁCH HÀNG
+            # Chỉ trả lời khi tin nhắn MỚI NHẤT trong hội thoại (không tính Ad Card SYSTEM) thực sự là của KHÁCH HÀNG
             latest_msg = (
                 await db.execute(
                     select(Message)
-                    .where(Message.conversation_id == conv.id)
+                    .where(
+                        Message.conversation_id == conv.id,
+                        Message.sender != MessageSender.SYSTEM,
+                    )
                     .order_by(Message.created_at.desc(), Message.id.desc())
                     .limit(1)
                 )
@@ -546,7 +570,10 @@ class ConversationService:
         latest_sender = (
             await db.execute(
                 select(Message.sender)
-                .where(Message.conversation_id == conv.id)
+                .where(
+                    Message.conversation_id == conv.id,
+                    Message.sender != MessageSender.SYSTEM,
+                )
                 .order_by(Message.created_at.desc(), Message.id.desc())
                 .limit(1)
             )

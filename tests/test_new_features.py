@@ -1675,3 +1675,64 @@ async def test_private_reply_inbox_dmt43_sends_quick_reply_and_photos(db_session
         assert mock_send.await_count == 1
         assert "DMT43" in mock_send.await_args.args[1]
         assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/dmt43.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_ad_card_after_customer_message_still_replies_with_hp125(db_session):
+    import json
+    from sqlalchemy import select
+    from app.models.product import Product
+    from app.models.staff import StaffControl
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+
+    db_session.add(Product(
+        code="HP125",
+        name="Tóc giả HP125",
+        price=199000,
+        is_active=True,
+        auto_reply_template=json.dumps([
+            {"text": "HP125 ວິກຜົມຄຸນນະພາບດີ ລາຄາ 199,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/hp125.jpg"]}
+        ]),
+    ))
+    await db_session.commit()
+
+    # Giả lập đúng ca May Lin: khách nhắn trước (idx=0), Pancake gắn Card quảng cáo 23/11-HP125 sau (idx=1)
+    fake_msgs = {
+        "messages": [
+            {
+                "id": "m_maylin_cust_1",
+                "message": "ສິນຄ້າຊິ້ນນີ້ລາຄາເທົ່າໃດ?",
+                "from": {"id": "u_maylin", "name": "May Lin"},
+            },
+            {
+                "id": "m_maylin_ad_2",
+                "message": "",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "attachments": [
+                    {
+                        "ad_id": "120252118963330267",
+                        "title": "23/11-HP125",
+                        "description": "HP125 💇‍♀️✨ ວິກຜົມຄຸນນະພາບດີ - ບ່ຽງລຸກໃໝ່ໃຫ້ສວຍ",
+                    }
+                ],
+            },
+        ]
+    }
+
+    worker = PollingWorker()
+    with patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_msgs)), \
+         patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send:
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_maylin_hp125", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-09T23:52:54", "customers": [{"id": "u_maylin", "name": "May Lin"}]},
+            sync_only=False,
+        )
+        assert mock_send.await_count == 1
+        assert "HP125" in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/hp125.jpg"]
+
+    sc = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_maylin_hp125"))).scalar_one_or_none()
+    assert sc is None or not sc.staff_active
