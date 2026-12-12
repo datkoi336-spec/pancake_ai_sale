@@ -1188,7 +1188,7 @@
       </div>
       <div class="form-group">
         <label>OPENAI_MODEL</label>
-        <input id="cfg-openai-model" placeholder="gemini-2.5-flash">
+        <input id="cfg-openai-model" placeholder="gemini-3.5-flash-lite">
       </div>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">
@@ -1203,6 +1203,26 @@
     </div>
     <button class="btn btn-primary" onclick="saveAiTelegramConfig()">💾 Lưu cấu hình AI &amp; Telegram</button>
     <span id="cfg-ai-save-status" style="margin-left:12px;font-size:13px"></span>
+  </div>
+  <div class="card" style="margin-bottom:16px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <h3 style="font-size:16px;margin:0">🔄 Nguồn AI dự phòng (Tự xoay vòng khi hết quota 429)</h3>
+      <span id="ai-providers-badge" class="badge badge-info">Đang tải...</span>
+    </div>
+    <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">
+      Khi nguồn AI chính gặp lỗi <code>429</code> (hết lượt/phút hoặc hết lượt/ngày) hoặc mất kết nối, bot tự đưa nguồn đó vào trạng thái tạm nghỉ và lập tức chuyển sang các nguồn bên dưới theo thứ tự ưu tiên từ trên xuống — không làm gián đoạn tư vấn khách.
+    </p>
+    <div id="ai-presets-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
+      <span style="font-size:12px;color:var(--text-muted);font-weight:600">Thêm nhanh mẫu Free:</span>
+    </div>
+    <div id="ai-providers-list" style="display:flex;flex-direction:column;gap:10px;margin-bottom:12px"></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <button type="button" class="btn btn-outline" onclick="addCustomAiProvider()">➕ Thêm nguồn tùy chỉnh</button>
+      <button type="button" class="btn btn-primary" onclick="saveAiProviders()">💾 Lưu danh sách dự phòng</button>
+      <button type="button" class="btn btn-secondary" onclick="testAllAiProviders()">⚡ Test tất cả nguồn AI</button>
+      <span id="ai-providers-status" style="font-size:13px"></span>
+    </div>
+    <div id="ai-providers-test-results" style="margin-top:10px"></div>
   </div>
   <div class="card" style="margin-bottom:16px">
     <h3 style="margin-bottom:8px;font-size:16px">🔐 Cấu hình kết nối &amp; Bảo mật (SECRET_KEY / Pancake)</h3>
@@ -1410,7 +1430,7 @@ function loadPage(page) {
   else if (page === 'orders') loadOrders();
   else if (page === 'products') loadProducts();
   else if (page === 'logs') loadLogs();
-  else if (page === 'settings') { loadFollowupSettings(); loadCommentSettings(); loadSystemConfigForm(); }
+  else if (page === 'settings') { loadFollowupSettings(); loadCommentSettings(); loadSystemConfigForm(); loadAiProviders(); }
 }
 
 // ── API helpers ─────────────────────────────────────────────────────────────
@@ -2080,8 +2100,258 @@ async function loadSystemConfigForm() {
     document.getElementById('cfg-tg-chat-id').value = cfg.telegram_staff_chat_id || '';
     const sum = document.getElementById('cfg-ai-summary');
     if (sum) {
-      sum.textContent = `AI: ${cfg.openai_keys_count || 0} key • Telegram: ${cfg.has_telegram_token ? 'Đã cấu hình' : 'Chưa có token'}`;
+      const totalProv = cfg.ai_providers_count ?? cfg.openai_keys_count ?? 0;
+      sum.textContent = `AI: ${totalProv} nguồn (chính + dự phòng) • Telegram: ${cfg.has_telegram_token ? 'Đã cấu hình' : 'Chưa có token'}`;
     }
+  }
+}
+
+let _aiProvidersState = [];
+let _aiPresetsList = [];
+
+async function loadAiProviders() {
+  const listEl = document.getElementById('ai-providers-list');
+  const badgeEl = document.getElementById('ai-providers-badge');
+  const presetsEl = document.getElementById('ai-presets-bar');
+  if (!listEl) return;
+
+  const data = await apiFetch('/api/system/ai-providers');
+  if (!data) {
+    if (badgeEl) badgeEl.textContent = 'Lỗi tải dữ liệu';
+    return;
+  }
+  _aiPresetsList = Array.isArray(data.presets) ? data.presets : [];
+  _aiProvidersState = Array.isArray(data.providers) ? data.providers : [];
+
+  if (badgeEl) {
+    badgeEl.textContent = `Tổng đang bật: ${data.total_active || 0} nguồn`;
+  }
+  if (presetsEl) {
+    const labelHtml = '<span style="font-size:12px;color:var(--text-muted);font-weight:600">Thêm nhanh mẫu Free:</span>';
+    presetsEl.innerHTML = labelHtml + _aiPresetsList.map((pr, idx) => `
+      <button type="button" class="btn btn-outline btn-sm" style="padding:4px 9px;font-size:12px"
+        title="Base: ${escHtml(pr.base_url)} | Model: ${escHtml(pr.model)}"
+        onclick="addPresetAiProvider(${idx})">+ ${escHtml(pr.name)}</button>
+    `).join('');
+  }
+  renderAiProvidersList();
+}
+
+function _syncAiProvidersFromDom() {
+  const rows = document.querySelectorAll('#ai-providers-list .ai-prov-row');
+  rows.forEach((row, idx) => {
+    if (!_aiProvidersState[idx]) return;
+    _aiProvidersState[idx].enabled = !!row.querySelector('.ai-prov-enabled')?.checked;
+    _aiProvidersState[idx].name = (row.querySelector('.ai-prov-name')?.value || '').trim();
+    _aiProvidersState[idx].base_url = (row.querySelector('.ai-prov-base')?.value || '').trim();
+    _aiProvidersState[idx].model = (row.querySelector('.ai-prov-model')?.value || '').trim();
+    const rawKey = (row.querySelector('.ai-prov-key')?.value || '').trim();
+    if (rawKey) {
+      _aiProvidersState[idx]._pending_key = rawKey;
+    }
+  });
+}
+
+function renderAiProvidersList() {
+  const listEl = document.getElementById('ai-providers-list');
+  if (!listEl) return;
+  if (!_aiProvidersState.length) {
+    listEl.innerHTML = '<div style="padding:14px;border:1px dashed var(--border);border-radius:8px;color:var(--text-muted);font-size:13px">Chưa có nguồn dự phòng nào. Bấm các nút <strong>+ Google AI Studio</strong>, <strong>+ Groq</strong>, <strong>+ Mistral</strong>... ở trên để thêm nhanh.</div>';
+    return;
+  }
+
+  listEl.innerHTML = _aiProvidersState.map((p, idx) => {
+    const statusBadge = p.status === 'cooldown'
+      ? `<span class="badge" style="background:rgba(245,158,11,0.16);color:#f59e0b">⏳ Nghỉ ${p.cooldown_remaining_sec || 0}s</span>`
+      : (p.has_key || p._pending_key
+          ? '<span class="badge badge-green">✅ Sẵn sàng</span>'
+          : '<span class="badge" style="background:rgba(239,68,68,0.14);color:#ef4444">⚠️ Chưa nhập Key</span>');
+    const signupBtn = p.signup_url
+      ? `<a href="${escHtml(p.signup_url)}" target="_blank" rel="noopener" style="font-size:11px;color:var(--accent);text-decoration:underline">Lấy key Free ↗</a>`
+      : '';
+    const keyPlaceholder = p.api_key_masked
+      ? `Đã lưu (${p.api_key_masked}) — nhập mới nếu muốn đổi`
+      : 'Dán API Key vào đây...';
+    return `
+      <div class="ai-prov-row" data-idx="${idx}" style="border:1px solid var(--border);border-radius:10px;padding:12px;background:rgba(255,255,255,0.02)">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <input type="checkbox" class="ai-prov-enabled" ${p.enabled !== false ? 'checked' : ''} style="width:16px;height:16px;cursor:pointer" title="Bật/tắt nguồn này">
+            <span style="font-size:12px;font-weight:700;color:var(--text-muted)">#${idx + 1}</span>
+            ${statusBadge}
+            ${signupBtn}
+            <span class="ai-prov-inline-test" id="ai-prov-test-${idx}" style="font-size:12px"></span>
+          </div>
+          <div style="display:flex;gap:4px">
+            <button type="button" class="btn btn-outline btn-sm" style="padding:3px 7px;font-size:12px" onclick="moveAiProvider(${idx}, -1)" ${idx === 0 ? 'disabled' : ''} title="Ưu tiên lên trên">↑</button>
+            <button type="button" class="btn btn-outline btn-sm" style="padding:3px 7px;font-size:12px" onclick="moveAiProvider(${idx}, 1)" ${idx === _aiProvidersState.length - 1 ? 'disabled' : ''} title="Đưa xuống dưới">↓</button>
+            <button type="button" class="btn btn-outline btn-sm" style="padding:3px 8px;font-size:12px" onclick="testSingleAiProvider(${idx})">⚡ Test</button>
+            <button type="button" class="btn btn-outline btn-sm" style="padding:3px 8px;font-size:12px;color:var(--danger)" onclick="removeAiProvider(${idx})" title="Xóa nguồn này">🗑️</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px">
+          <div>
+            <label style="font-size:11px;color:var(--text-muted)">Tên gợi nhớ</label>
+            <input class="ai-prov-name" value="${escHtml(p.name || '')}" placeholder="VD: Groq dự phòng 1">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-muted)">OPENAI_BASE_URL</label>
+            <input class="ai-prov-base" value="${escHtml(p.base_url || '')}" placeholder="https://api.groq.com/openai/v1">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-muted)">OPENAI_MODEL</label>
+            <input class="ai-prov-model" value="${escHtml(p.model || '')}" placeholder="openai/gpt-oss-120b">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-muted)">API Key</label>
+            <input class="ai-prov-key" type="password" value="${escHtml(p._pending_key || '')}" placeholder="${escHtml(keyPlaceholder)}">
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function addPresetAiProvider(presetIdx) {
+  _syncAiProvidersFromDom();
+  const pr = _aiPresetsList[presetIdx];
+  if (!pr) return;
+  _aiProvidersState.push({
+    id: '',
+    name: pr.name,
+    base_url: pr.base_url,
+    model: pr.model,
+    signup_url: pr.signup_url,
+    enabled: true,
+    has_key: false,
+    api_key_masked: '',
+    _pending_key: '',
+  });
+  renderAiProvidersList();
+}
+
+function addCustomAiProvider() {
+  _syncAiProvidersFromDom();
+  _aiProvidersState.push({
+    id: '',
+    name: `Nguồn dự phòng #${_aiProvidersState.length + 1}`,
+    base_url: '',
+    model: '',
+    enabled: true,
+    has_key: false,
+    api_key_masked: '',
+    _pending_key: '',
+  });
+  renderAiProvidersList();
+}
+
+function moveAiProvider(idx, delta) {
+  _syncAiProvidersFromDom();
+  const target = idx + delta;
+  if (target < 0 || target >= _aiProvidersState.length) return;
+  const tmp = _aiProvidersState[idx];
+  _aiProvidersState[idx] = _aiProvidersState[target];
+  _aiProvidersState[target] = tmp;
+  renderAiProvidersList();
+}
+
+function removeAiProvider(idx) {
+  _syncAiProvidersFromDom();
+  _aiProvidersState.splice(idx, 1);
+  renderAiProvidersList();
+}
+
+async function saveAiProviders() {
+  _syncAiProvidersFromDom();
+  const statusEl = document.getElementById('ai-providers-status');
+  if (statusEl) {
+    statusEl.style.color = 'var(--text-muted)';
+    statusEl.textContent = '⏳ Đang lưu...';
+  }
+  const payloadProviders = _aiProvidersState.map(p => ({
+    id: p.id || '',
+    name: p.name || '',
+    base_url: p.base_url || '',
+    model: p.model || '',
+    api_key: p._pending_key || '',
+    enabled: p.enabled !== false,
+  }));
+  const resp = await fetch('/api/system/ai-providers', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ providers: payloadProviders }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    if (statusEl) {
+      statusEl.style.color = 'var(--danger)';
+      statusEl.textContent = '❌ ' + (data.detail || 'Lưu thất bại');
+    }
+    return;
+  }
+  if (statusEl) {
+    statusEl.style.color = 'var(--success)';
+    statusEl.textContent = '✅ ' + (data.message || 'Đã lưu');
+    setTimeout(() => { statusEl.textContent = ''; }, 5000);
+  }
+  await loadAiProviders();
+  await loadSystemConfigForm();
+}
+
+async function testSingleAiProvider(idx) {
+  _syncAiProvidersFromDom();
+  const p = _aiProvidersState[idx];
+  const el = document.getElementById(`ai-prov-test-${idx}`);
+  if (!p || !el) return;
+  el.style.color = 'var(--text-muted)';
+  el.textContent = '⏳ Đang test...';
+  const resp = await fetch('/api/system/ai-providers/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider: {
+        id: p.id || '',
+        name: p.name || '',
+        base_url: p.base_url || '',
+        model: p.model || '',
+        api_key: p._pending_key || '',
+      },
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  const r = (data.results && data.results[0]) || null;
+  if (!resp.ok || !r) {
+    el.style.color = 'var(--danger)';
+    el.textContent = '❌ Lỗi test';
+    return;
+  }
+  el.style.color = r.success ? 'var(--success)' : 'var(--danger)';
+  el.textContent = r.message || '';
+}
+
+async function testAllAiProviders() {
+  const box = document.getElementById('ai-providers-test-results');
+  const statusEl = document.getElementById('ai-providers-status');
+  if (box) box.innerHTML = '<div style="font-size:12px;color:var(--text-muted)">⏳ Đang test toàn bộ nguồn AI...</div>';
+  const data = await apiFetch('/api/system/ai-providers/test', { method: 'POST', body: '{}' });
+  if (!data) {
+    if (box) box.innerHTML = '<div class="alert alert-danger">Không thể kiểm tra danh sách nguồn AI</div>';
+    return;
+  }
+  if (!data.results || !data.results.length) {
+    if (box) box.innerHTML = '<div class="alert alert-warning">Chưa có nguồn AI nào được cấu hình để test.</div>';
+    return;
+  }
+  if (statusEl) {
+    statusEl.style.color = data.ok_count > 0 ? 'var(--success)' : 'var(--danger)';
+    statusEl.textContent = `Hoạt động: ${data.ok_count}/${data.total} nguồn`;
+  }
+  if (box) {
+    box.innerHTML = data.results.map(r => `
+      <div class="alert ${r.success ? 'alert-success' : 'alert-danger'}" style="margin-bottom:6px;padding:8px 12px;font-size:12px">
+        <strong>${escHtml(r.name || '')}</strong> (<code>${escHtml(r.model || '')}</code>): ${escHtml(r.message || '')}
+      </div>
+    `).join('');
   }
 }
 
@@ -2112,6 +2382,7 @@ async function saveAiTelegramConfig() {
   statusEl.style.color = 'var(--success)';
   statusEl.textContent = '✅ ' + data.message;
   loadSystemConfigForm();
+  loadAiProviders();
 }
 
 async function saveSystemConfigFromSettings() {

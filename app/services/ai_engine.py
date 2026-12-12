@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from typing import Optional
 import httpx
@@ -87,20 +88,89 @@ class AIEngine:
 
     def __init__(self):
         self._client: Optional[AsyncOpenAI] = None
-        self._clients_by_key: dict[str, AsyncOpenAI] = {}
+        self._clients_by_key: dict[tuple[str, str], AsyncOpenAI] = {}
         self._active_key_index: int = 0
+        self._provider_cooldowns: dict[str, float] = {}
+        self._provider_stats: dict[str, dict] = {}
+        self._last_used_provider_name: str = ""
         self._product_ctx_cache: tuple[float, str] = (0.0, "")
         self._reply_cache: dict[tuple, tuple[float, dict]] = {}
 
-    def _use_anthropic_messages(self) -> bool:
-        key = (settings.OPENAI_API_KEY or "").strip()
-        base = (settings.OPENAI_BASE_URL or "").strip().lower()
+    def reset_clients(self):
+        """Xóa cache client & trạng thái cooldown khi người dùng cập nhật danh sách AI."""
+        self._clients_by_key.clear()
+        self._client = None
+        self._provider_cooldowns.clear()
+        self._provider_stats.clear()
+        self._conn_test_cache = None
+        self._active_key_index = 0
+        self._last_used_provider_name = ""
+
+    @staticmethod
+    def _provider_fp(provider: dict) -> str:
+        b = (provider.get("base_url") or "").strip().rstrip("/").lower()
+        k = (provider.get("api_key") or "").strip()
+        m = (provider.get("model") or "").strip()
+        return f"{b}|{k}|{m}"
+
+    @staticmethod
+    def _cooldown_seconds_for_error(err_text: str) -> int:
+        low = (err_text or "").lower()
+        if "400" in low and any(
+            tok in low for tok in ("image", "vision", "multimodal", "image_url", "does not support")
+        ):
+            return 0
+        if any(
+            tok in low
+            for tok in (
+                "402", "401", "403", "billing", "insufficient_quota",
+                "per day", "daily", "rpd", "blocked", "invalid_api_key", "permission",
+            )
+        ):
+            return 300
+        if any(
+            tok in low
+            for tok in (
+                "429", "rate_limit", "rate limit", "quota",
+                "resource_exhausted", "limit_exceeded", "too many requests",
+            )
+        ):
+            return 60
+        if any(tok in low for tok in ("500", "502", "503", "504", "timeout", "timed out", "connection")):
+            return 30
+        return 15
+
+    def get_provider_runtime_status(self, provider: dict) -> dict:
+        fp = self._provider_fp(provider)
+        now = time.monotonic()
+        cd_until = self._provider_cooldowns.get(fp, 0.0)
+        rem = max(0, int(round(cd_until - now)))
+        st = self._provider_stats.get(fp) or {}
+        return {
+            "status": "cooldown" if rem > 0 else "ready",
+            "cooldown_remaining_sec": rem,
+            "ok_count": int(st.get("ok_count", 0)),
+            "err_count": int(st.get("err_count", 0)),
+            "last_error": str(st.get("last_error", "") or "")[:180],
+        }
+
+    def _use_anthropic_messages(self, api_key: str = "", base_url: Optional[str] = None) -> bool:
+        key = (api_key or settings.OPENAI_API_KEY or "").strip()
+        base = (settings.OPENAI_BASE_URL if base_url is None else base_url).strip().lower()
         return key.startswith("sk-ant-") or "gwai.cloud" in base
 
-    def _get_models_to_try(self) -> list[str]:
+    def _get_models_to_try(
+        self,
+        primary_model: str = "",
+        base_url: Optional[str] = None,
+        allow_fallbacks: bool = True,
+    ) -> list[str]:
         """Danh sách model ưu tiên + dự phòng tự động chuyển khi model chính lỗi."""
-        primary = (settings.OPENAI_MODEL or "").strip()
-        base = (settings.OPENAI_BASE_URL or "").strip().lower()
+        primary = (primary_model or settings.OPENAI_MODEL or "").strip()
+        if not allow_fallbacks and primary:
+            return [primary]
+
+        base = (settings.OPENAI_BASE_URL if base_url is None else base_url).strip().lower()
         if "gwai.cloud" in base:
             fallbacks = [
                 "gemini-4-hydrogen",
@@ -110,11 +180,13 @@ class AIEngine:
                 "claude-sonnet-4-6",
             ]
         elif "generativelanguage.googleapis.com" in base:
-            fallbacks = ["gemini-2.5-flash", "gemini-2.0-flash"]
+            fallbacks = ["gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite"]
         elif "muse" in base:
             fallbacks = ["muse-spark"]
-        else:
+        elif not base or "api.openai.com" in base:
             fallbacks = ["gpt-4o-mini", "gpt-4o"]
+        else:
+            fallbacks = []
 
         models = []
         for m in [primary] + fallbacks:
@@ -129,43 +201,96 @@ class AIEngine:
         temperature: float,
         json_mode: bool = False,
     ) -> tuple[str, str]:
-        """Thử lần lượt các API Key & model; nếu hết quota/lỗi sẽ tự đổi sang API Key tiếp theo."""
-        keys = settings.get_openai_api_keys()
-        if not keys:
+        """Thử lần lượt các nguồn AI (chính + dự phòng); tự động cooldown & xoay nguồn khi gặp 429/lỗi."""
+        providers = settings.get_ai_providers()
+        if not providers:
             raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
 
-        total_keys = len(keys)
-        start_k = self._active_key_index % total_keys
+        now = time.monotonic()
+        healthy: list[dict] = []
+        cooled: list[tuple[float, dict]] = []
+        for p in providers:
+            cd_until = self._provider_cooldowns.get(self._provider_fp(p), 0.0)
+            if cd_until <= now:
+                healthy.append(p)
+            else:
+                cooled.append((cd_until, p))
+        cooled.sort(key=lambda item: item[0])
+        ordered_providers = healthy + [item[1] for item in cooled]
+
+        is_multimodal = any(
+            isinstance(m.get("content"), list)
+            and any(
+                isinstance(b, dict) and b.get("type") in ("image_url", "input_audio")
+                for b in m["content"]
+            )
+            for m in messages
+        )
+
+        total_providers = len(ordered_providers)
+        first_primary_fp = self._provider_fp(providers[0])
         last_err = None
 
-        for offset in range(total_keys):
-            k_idx = (start_k + offset) % total_keys
-            api_key = keys[k_idx]
-            for m_idx, model_name in enumerate(self._get_models_to_try()):
+        for p_idx, prov in enumerate(ordered_providers):
+            fp = self._provider_fp(prov)
+            allow_fallbacks = bool(prov.get("is_primary") or total_providers == 1)
+            models = self._get_models_to_try(
+                primary_model=prov.get("model", ""),
+                base_url=prov.get("base_url", ""),
+                allow_fallbacks=allow_fallbacks,
+            )
+            for m_idx, model_name in enumerate(models):
                 try:
-                    text = await self._chat_complete(
-                        model_name=model_name,
-                        messages=messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        json_mode=json_mode,
-                        api_key=api_key,
+                    call_kwargs = {
+                        "model_name": model_name,
+                        "messages": messages,
+                        "max_tokens": max_tokens,
+                        "temperature": temperature,
+                        "json_mode": json_mode,
+                        "api_key": prov.get("api_key", ""),
+                    }
+                    if not prov.get("is_primary"):
+                        call_kwargs["base_url"] = prov.get("base_url", "")
+                    text = await self._chat_complete(**call_kwargs)
+                    self._provider_cooldowns.pop(fp, None)
+                    st = self._provider_stats.setdefault(
+                        fp, {"ok_count": 0, "err_count": 0, "last_error": "", "last_used_at": 0.0}
                     )
-                    if k_idx != self._active_key_index:
-                        self._active_key_index = k_idx
-                        logger.warning(f"🔄 Đã tự động chuyển sang API Key #{k_idx + 1} (model={model_name})")
+                    st["ok_count"] += 1
+                    st["last_error"] = ""
+                    st["last_used_at"] = time.time()
+                    if prov.get("is_primary") and "key_index" in prov:
+                        self._active_key_index = int(prov["key_index"])
+                    self._last_used_provider_name = prov.get("name") or prov.get("id") or model_name
+
+                    if fp != first_primary_fp:
+                        logger.warning(
+                            f"🔄 Đã tự động chuyển sang nguồn AI: {self._last_used_provider_name} (model={model_name})"
+                        )
                     elif m_idx > 0:
                         logger.warning(f"🔄 Model chính lỗi → đã tự động chuyển sang model {model_name}")
                     return text, model_name
                 except Exception as e:
                     last_err = e
-                    err_low = str(e).lower()
-                    logger.warning(f"AI API error (key=#{k_idx + 1}, model={model_name}, attempt={m_idx + 1}): {e}")
-                    if total_keys > 1 and any(
-                        tok in err_low
-                        for tok in ("429", "403", "401", "quota", "rate_limit", "limit_exceeded", "permission")
-                    ):
+                    err_str = str(e)
+                    cd = self._cooldown_seconds_for_error(err_str)
+                    logger.warning(
+                        f"AI API error (nguồn={prov.get('name')}, model={model_name}, attempt={m_idx + 1}): {e}"
+                    )
+
+                    if is_multimodal and cd == 0:
                         break
+
+                    st = self._provider_stats.setdefault(
+                        fp, {"ok_count": 0, "err_count": 0, "last_error": "", "last_used_at": 0.0}
+                    )
+                    st["err_count"] += 1
+                    st["last_error"] = err_str[:180]
+
+                    if cd > 0 and (total_providers > 1 or cd >= 60):
+                        self._provider_cooldowns[fp] = time.monotonic() + cd
+                        if total_providers > 1 or p_idx < total_providers - 1:
+                            break
         raise RuntimeError(str(last_err or "Không gọi được model AI nào"))
 
     async def _chat_complete(
@@ -176,16 +301,21 @@ class AIEngine:
         temperature: float,
         json_mode: bool = False,
         api_key: str = "",
+        base_url: Optional[str] = None,
     ) -> str:
         """Gọi AI thống nhất: hỗ trợ cả OpenAI-compatible và Anthropic /v1/messages (1gw.gwai.cloud)."""
-        keys = settings.get_openai_api_keys()
-        if not keys:
-            raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
-        active_key = (api_key or keys[self._active_key_index % len(keys)]).strip()
+        active_key = (api_key or settings.OPENAI_API_KEY or "").strip()
+        if not active_key:
+            keys = settings.get_openai_api_keys()
+            if not keys:
+                raise ValueError("⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env")
+            active_key = keys[self._active_key_index % len(keys)].strip()
 
-        if self._use_anthropic_messages():
+        resolved_base = (settings.OPENAI_BASE_URL if base_url is None else base_url).strip()
+
+        if self._use_anthropic_messages(active_key, resolved_base):
             import httpx
-            base = (settings.OPENAI_BASE_URL or "https://api.anthropic.com").strip().rstrip("/")
+            base = (resolved_base or "https://api.anthropic.com").strip().rstrip("/")
             if base.endswith("/v1"):
                 base = base[:-3]
             url = f"{base}/v1/messages"
@@ -217,7 +347,7 @@ class AIEngine:
             if system_parts:
                 payload["system"] = "\n\n".join(system_parts)
 
-            async with httpx.AsyncClient(timeout=60.0) as hc:
+            async with self._build_http_client(timeout=60.0) as hc:
                 resp = await hc.post(
                     url,
                     headers={
@@ -234,7 +364,7 @@ class AIEngine:
                 text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
                 return text.strip()
 
-        client = self._get_client(active_key)
+        client = self._get_client(active_key, resolved_base)
         kwargs: dict = {
             "model": model_name,
             "messages": messages,
@@ -246,23 +376,38 @@ class AIEngine:
         response = await client.chat.completions.create(**kwargs)
         return (response.choices[0].message.content or "").strip()
 
-    def _get_client(self, api_key: str = "") -> AsyncOpenAI:
-        keys = settings.get_openai_api_keys()
-        if not settings.is_openai_configured or not keys:
-            raise ValueError(
-                "⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env"
-            )
-        target_key = (api_key or keys[self._active_key_index % len(keys)]).strip()
-        if target_key not in self._clients_by_key:
+    @staticmethod
+    def _build_http_client(timeout: float = 35.0) -> httpx.AsyncClient:
+        """Tạo HTTP client ưu tiên IPv4 để tránh lỗi treo/timeout kết nối IPv6 trên Windows."""
+        try:
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+            return httpx.AsyncClient(transport=transport, timeout=timeout, follow_redirects=True)
+        except Exception:
+            return httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+
+    def _get_client(self, api_key: str = "", base_url: Optional[str] = None) -> AsyncOpenAI:
+        target_key = (api_key or "").strip()
+        if not target_key:
+            keys = settings.get_openai_api_keys()
+            if not settings.is_openai_configured or not keys:
+                raise ValueError(
+                    "⚠️ OPENAI_API_KEY chưa được cấu hình trong file .env"
+                )
+            target_key = keys[self._active_key_index % len(keys)].strip()
+
+        resolved_base = (settings.OPENAI_BASE_URL if base_url is None else base_url).strip()
+        cache_key = (resolved_base.rstrip("/").lower(), target_key)
+        if cache_key not in self._clients_by_key:
             kwargs: dict = {
                 "api_key": target_key,
-                "timeout": 28.0,
+                "timeout": 35.0,
                 "max_retries": 0,
+                "http_client": self._build_http_client(timeout=35.0),
             }
-            if settings.OPENAI_BASE_URL:
-                kwargs["base_url"] = settings.OPENAI_BASE_URL.strip()
-            self._clients_by_key[target_key] = AsyncOpenAI(**kwargs)
-        self._client = self._clients_by_key[target_key]
+            if resolved_base:
+                kwargs["base_url"] = resolved_base
+            self._clients_by_key[cache_key] = AsyncOpenAI(**kwargs)
+        self._client = self._clients_by_key[cache_key]
         return self._client
 
     def detect_language(self, text: str) -> Language:
@@ -851,13 +996,54 @@ class AIEngine:
             "📍 ກະລຸນາສົ່ງ ທີ່ຢູ່ (ບ້ານ, ເມືອງ, ແຂວງ) ແລະ ເບີໂທ ເພື່ອນ້ອງຈັດສົ່ງໃຫ້ເດີ້ເຈົ້າ 🙏"
         )
 
+    async def test_provider(self, provider: dict) -> dict:
+        """Kiểm tra trực tiếp một nguồn AI cụ thể (đo độ trễ ms)."""
+        name = (provider.get("name") or provider.get("id") or "AI Provider").strip()
+        model = (provider.get("model") or settings.OPENAI_MODEL or "gpt-4o-mini").strip()
+        api_key = (provider.get("api_key") or "").strip()
+        base_url = (provider.get("base_url") or "").strip()
+        if not api_key:
+            return {
+                "success": False,
+                "name": name,
+                "model": model,
+                "latency_ms": 0,
+                "message": "❌ Thiếu API Key",
+            }
+        t0 = time.perf_counter()
+        try:
+            await self._chat_complete(
+                model_name=model,
+                messages=[{"role": "user", "content": "ok"}],
+                max_tokens=5,
+                temperature=0,
+                api_key=api_key,
+                base_url=base_url,
+            )
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return {
+                "success": True,
+                "name": name,
+                "model": model,
+                "latency_ms": ms,
+                "message": f"✅ OK ({ms}ms)",
+            }
+        except Exception as e:
+            ms = int(round((time.perf_counter() - t0) * 1000))
+            return {
+                "success": False,
+                "name": name,
+                "model": model,
+                "latency_ms": ms,
+                "message": f"❌ {str(e)[:160]}",
+            }
+
     async def test_connection(self, force: bool = False) -> dict:
-        """Kiểm tra kết nối OpenAI / Gateway (cache 10 phút để không tốn token thừa)"""
-        import time
-        keys = settings.get_openai_api_keys()
-        if not keys:
+        """Kiểm tra kết nối AI (hỗ trợ đa nguồn, cache 10 phút để không tốn token thừa)"""
+        providers = settings.get_ai_providers()
+        if not providers:
             return {"success": False, "message": "❌ Chưa cấu hình OPENAI_API_KEY"}
-        cache_key = (keys[0], settings.OPENAI_MODEL, settings.OPENAI_BASE_URL)
+        cache_key = tuple(self._provider_fp(p) for p in providers)
         cached = getattr(self, "_conn_test_cache", None)
         if not force and cached and cached[0] == cache_key and (time.monotonic() - cached[1]) < 600.0:
             return dict(cached[2])
@@ -867,9 +1053,10 @@ class AIEngine:
                 max_tokens=2,
                 temperature=0,
             )
+            prov_name = self._last_used_provider_name or "Chính #1"
             res = {
                 "success": True,
-                "message": f"✅ OpenAI kết nối thành công (model: {used_model})",
+                "message": f"✅ AI kết nối thành công (nguồn: {prov_name}, model: {used_model}, tổng {len(providers)} nguồn)",
             }
             self._conn_test_cache = (cache_key, time.monotonic(), res)
             return res
@@ -1018,42 +1205,64 @@ class AIEngine:
                 return ""
             return txt
 
-        # 1. Nếu dùng Gemini API gốc: gọi native generateContent hỗ trợ trực tiếp audio/mp4, ogg, m4a...
-        if "generativelanguage.googleapis.com" in base_low:
-            keys = settings.get_openai_api_keys()
-            total_keys = len(keys)
-            if total_keys:
-                start_k = self._active_key_index % total_keys
-                async with httpx.AsyncClient(timeout=30.0) as hc:
-                    for offset in range(total_keys):
-                        k_idx = (start_k + offset) % total_keys
-                        api_key = keys[k_idx]
-                        for model_name in self._get_models_to_try():
-                            try:
-                                r = await hc.post(
-                                    f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                                    params={"key": api_key},
-                                    json={
-                                        "contents": [{
-                                            "parts": [
-                                                {"text": stt_prompt},
-                                                {"inline_data": {"mime_type": mime_type, "data": b64}},
-                                            ]
-                                        }]
-                                    },
+        # 1. Nếu có bất kỳ nguồn Gemini API gốc nào: gọi native generateContent hỗ trợ trực tiếp audio/mp4, ogg, m4a...
+        all_providers = settings.get_ai_providers()
+        gemini_providers = [
+            p for p in all_providers if "generativelanguage.googleapis.com" in (p.get("base_url") or "").lower()
+        ]
+        if gemini_providers:
+            async with self._build_http_client(timeout=30.0) as hc:
+                for p in gemini_providers:
+                    api_key = p.get("api_key", "")
+                    for model_name in self._get_models_to_try(
+                        primary_model=p.get("model", "gemini-3.5-flash-lite"),
+                        base_url=p.get("base_url", ""),
+                        allow_fallbacks=True,
+                    ):
+                        try:
+                            r = await hc.post(
+                                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                                params={"key": api_key},
+                                json={
+                                    "contents": [{
+                                        "parts": [
+                                            {"text": stt_prompt},
+                                            {"inline_data": {"mime_type": mime_type, "data": b64}},
+                                        ]
+                                    }]
+                                },
+                            )
+                            if r.status_code == 200:
+                                data = r.json()
+                                parts = (
+                                    ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")
+                                    or []
                                 )
-                                if r.status_code == 200:
-                                    data = r.json()
-                                    parts = (
-                                        ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")
-                                        or []
-                                    )
-                                    text = _clean_transcript("".join(p.get("text", "") for p in parts))
-                                    if text:
-                                        self._active_key_index = k_idx
-                                        return text
-                            except Exception as e:
-                                logger.debug(f"Gemini native audio fallback ({model_name}): {e}")
+                                text = _clean_transcript("".join(pt.get("text", "") for pt in parts))
+                                if text:
+                                    return text
+                        except Exception as e:
+                            logger.debug(f"Gemini native audio fallback ({model_name}): {e}")
+
+        # 1b. Nếu có nguồn Groq: dùng Whisper siêu nhanh (whisper-large-v3-turbo)
+        groq_providers = [
+            p for p in all_providers if "api.groq.com" in (p.get("base_url") or "").lower()
+        ]
+        for gp in groq_providers:
+            try:
+                import io
+                g_client = self._get_client(gp.get("api_key", ""), gp.get("base_url", ""))
+                bio = io.BytesIO(audio_bytes)
+                bio.name = f"voice.{ext}"
+                tr = await g_client.audio.transcriptions.create(
+                    model="whisper-large-v3-turbo",
+                    file=bio,
+                )
+                cleaned = _clean_transcript(getattr(tr, "text", None) or "")
+                if cleaned:
+                    return cleaned
+            except Exception as e:
+                logger.debug(f"Groq Whisper audio fallback: {e}")
 
         # 2. Nếu dùng cổng proxy đa phương thức (Muse / OneAPI / NewAPI...): gửi trực tiếp data:audio/... qua image_url
         is_custom_proxy = bool(base_low and "api.openai.com" not in base_low and "generativelanguage.googleapis.com" not in base_low)
@@ -1076,11 +1285,15 @@ class AIEngine:
             except Exception as e:
                 logger.debug(f"Proxy data-uri audio transcription failed: {e}")
 
-        # 3. Thử OpenAI Whisper (/audio/transcriptions) nếu là OpenAI chuẩn
-        if not is_custom_proxy or "muse" not in base_low:
+        # 3. Thử OpenAI Whisper (/audio/transcriptions) nếu có nguồn OpenAI chuẩn
+        openai_providers = [
+            p for p in all_providers
+            if not (p.get("base_url") or "").strip() or "api.openai.com" in (p.get("base_url") or "").lower()
+        ]
+        for op in openai_providers:
             try:
                 import io
-                client = self._get_client()
+                client = self._get_client(op.get("api_key", ""), op.get("base_url", ""))
                 bio = io.BytesIO(audio_bytes)
                 bio.name = f"voice.{ext}"
                 tr = await client.audio.transcriptions.create(

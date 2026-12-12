@@ -1,6 +1,7 @@
 """
 API Routes: Dashboard REST API
 """
+import asyncio
 import csv
 import io
 import logging
@@ -15,7 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, or_
 import secrets
 from app.database import get_db
-from app.config import get_settings
+from app.config import (
+    get_settings,
+    AI_PROVIDER_PRESETS,
+    load_fallback_providers,
+    save_fallback_providers,
+    mask_api_key,
+)
 from app.models.conversation import Conversation, ConversationStatus, Message
 from app.models.product import Product
 from app.models.order import Order
@@ -560,8 +567,10 @@ async def get_system_config(_=Depends(verify_auth)):
         "pancake_page_id_3": "" if pid3.startswith("your_") else pid3,
         "openai_base_url": settings.OPENAI_BASE_URL or "",
         "openai_model": settings.OPENAI_MODEL or "",
-        "has_openai_key": bool(settings.get_openai_api_keys()),
+        "has_openai_key": bool(settings.is_openai_configured),
         "openai_keys_count": len(settings.get_openai_api_keys()),
+        "ai_providers_count": len(settings.get_ai_providers()),
+        "fallback_providers_count": len([p for p in load_fallback_providers() if p.get("enabled", True)]),
         "telegram_staff_chat_id": settings.TELEGRAM_STAFF_CHAT_ID or "",
         "has_telegram_token": bool(settings.TELEGRAM_BOT_TOKEN and not settings.TELEGRAM_BOT_TOKEN.startswith("your_")),
         "needs_setup": needs_setup,
@@ -600,17 +609,120 @@ async def save_ai_telegram_config(data: dict, _=Depends(verify_auth)):
         setattr(settings, k, v)
     get_settings.cache_clear()
 
-    # Reset client cache nếu có để áp dụng key mới ngay lập tức
-    if hasattr(ai_engine, "_clients") and isinstance(ai_engine._clients, dict):
-        ai_engine._clients.clear()
-    ai_engine._active_key_index = 0
+    # Reset client & cooldown cache để áp dụng key mới ngay lập tức
+    ai_engine.reset_clients()
 
     return {
         "success": True,
-        "message": f"Đã lưu cấu hình AI & Telegram ({len(settings.get_openai_api_keys())} API key) và áp dụng ngay!",
+        "message": f"Đã lưu cấu hình AI & Telegram ({len(settings.get_ai_providers())} nguồn AI) và áp dụng ngay!",
         "openai_keys_count": len(settings.get_openai_api_keys()),
+        "ai_providers_count": len(settings.get_ai_providers()),
         "has_telegram_token": bool(settings.TELEGRAM_BOT_TOKEN and not settings.TELEGRAM_BOT_TOKEN.startswith("your_")),
     }
+
+
+def _masked_provider_dict(p: dict) -> dict:
+    raw_key = (p.get("api_key") or "").strip()
+    runtime = ai_engine.get_provider_runtime_status(p)
+    return {
+        "id": p.get("id", ""),
+        "name": p.get("name", ""),
+        "base_url": p.get("base_url", ""),
+        "model": p.get("model", ""),
+        "enabled": bool(p.get("enabled", True)),
+        "has_key": bool(raw_key and not raw_key.startswith("your_")),
+        "api_key_masked": mask_api_key(raw_key),
+        **runtime,
+    }
+
+
+@router.get("/system/ai-providers")
+async def get_ai_providers_config(_=Depends(verify_auth)):
+    """Lấy nguồn AI chính (.env), danh sách nguồn dự phòng (ẩn key) và preset miễn phí."""
+    primary_keys = settings.get_openai_api_keys()
+    primary_obj = {
+        "id": "primary",
+        "name": f"Nguồn chính (.env — {len(primary_keys)} key)" if primary_keys else "Nguồn chính (.env — chưa cài)",
+        "base_url": (settings.OPENAI_BASE_URL or "").strip(),
+        "model": (settings.OPENAI_MODEL or "").strip(),
+        "api_key": primary_keys[0] if primary_keys else "",
+        "enabled": bool(primary_keys),
+    }
+    raw_fallbacks = load_fallback_providers()
+    masked_fallbacks = [_masked_provider_dict(p) for p in raw_fallbacks]
+    return {
+        "primary": _masked_provider_dict(primary_obj),
+        "providers": masked_fallbacks,
+        "total_active": len(settings.get_ai_providers()),
+        "presets": AI_PROVIDER_PRESETS,
+    }
+
+
+@router.put("/system/ai-providers")
+async def update_ai_providers_config(body: dict, _=Depends(verify_auth)):
+    """Lưu danh sách nguồn AI dự phòng & tự xoay vòng vào data/ai_providers.json."""
+    incoming = body.get("providers")
+    if not isinstance(incoming, list):
+        raise HTTPException(400, "Trường 'providers' phải là một danh sách")
+
+    existing_keys = {p["id"]: p.get("api_key", "") for p in load_fallback_providers()}
+    for idx, item in enumerate(incoming):
+        if not isinstance(item, dict):
+            raise HTTPException(400, f"Dòng #{idx + 1} không hợp lệ")
+        pid = str(item.get("id") or "").strip()
+        raw_key = str(item.get("api_key") or "").strip() or existing_keys.get(pid, "")
+        model = str(item.get("model") or "").strip()
+        enabled = bool(item.get("enabled", True))
+        if enabled and (not raw_key or not model):
+            name = str(item.get("name") or f"Dự phòng #{idx + 1}").strip()
+            raise HTTPException(400, f"Nguồn '{name}' cần nhập đủ API Key và Model (hoặc bỏ tick bật).")
+
+    saved = save_fallback_providers(incoming)
+    ai_engine.reset_clients()
+
+    masked_saved = [_masked_provider_dict(p) for p in saved]
+    total_active = len(settings.get_ai_providers())
+    return {
+        "success": True,
+        "message": f"Đã lưu {len(masked_saved)} nguồn dự phòng ({total_active} nguồn AI đang hoạt động)!",
+        "providers": masked_saved,
+        "total_active": total_active,
+    }
+
+
+@router.post("/system/ai-providers/test")
+async def test_ai_providers_endpoint(body: Optional[dict] = None, _=Depends(verify_auth)):
+    """Test kết nối trực tiếp 1 nguồn AI hoặc tất cả nguồn AI đang cấu hình."""
+    payload = body or {}
+    single = payload.get("provider")
+    if isinstance(single, dict):
+        pid = str(single.get("id") or "").strip()
+        resolved = dict(single)
+        if not (resolved.get("api_key") or "").strip():
+            if pid == "primary" or pid.startswith("primary_"):
+                keys = settings.get_openai_api_keys()
+                resolved["api_key"] = keys[0] if keys else ""
+                if not resolved.get("base_url"):
+                    resolved["base_url"] = settings.OPENAI_BASE_URL or ""
+                if not resolved.get("model"):
+                    resolved["model"] = settings.OPENAI_MODEL or "gpt-4o-mini"
+            else:
+                stored = {p["id"]: p for p in load_fallback_providers()}
+                if pid in stored:
+                    resolved["api_key"] = stored[pid].get("api_key", "")
+                    if not resolved.get("base_url"):
+                        resolved["base_url"] = stored[pid].get("base_url", "")
+                    if not resolved.get("model"):
+                        resolved["model"] = stored[pid].get("model", "")
+        res = await ai_engine.test_provider(resolved)
+        return {"results": [res], "ok_count": 1 if res["success"] else 0, "total": 1}
+
+    providers = settings.get_ai_providers()
+    if not providers:
+        return {"results": [], "ok_count": 0, "total": 0}
+    results = list(await asyncio.gather(*(ai_engine.test_provider(p) for p in providers)))
+    ok_count = sum(1 for r in results if r.get("success"))
+    return {"results": results, "ok_count": ok_count, "total": len(results)}
 
 
 @router.post("/system/config")
@@ -696,10 +808,10 @@ async def system_status(
             if pages_cnt
             else {"success": False, "message": "⚠️ Chưa cấu hình Pancake Page Token"}
         )
-        keys_cnt = len(settings.get_openai_api_keys())
+        active_providers = settings.get_ai_providers()
         openai_status = (
-            {"success": True, "message": f"✅ Đã cấu hình {keys_cnt} API key (model: {settings.OPENAI_MODEL})"}
-            if keys_cnt
+            {"success": True, "message": f"✅ Đã cấu hình {len(active_providers)} nguồn AI (chính + dự phòng)"}
+            if active_providers
             else {"success": False, "message": "⚠️ Chưa cấu hình OPENAI_API_KEY"}
         )
         telegram_status = (

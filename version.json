@@ -1,9 +1,9 @@
 {
-  "version": "1.1.8",
-  "released_at": "2026-12-09T16:58:41.234266+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.8/pancake_ai_sale-v1.1.8.zip",
-  "sha256": "70c311d6a841b971b59f21c4fd73b2f5d0d8e28f9feed8a8a810585bf3590925",
-  "signature": "J0CzqnNk5kzRDWT3kMz_pcHa9X-kigJ7WMreppsCxugUQ8n-BA0Fwkb2_x-4TV69s0puWngITqK3Mt67JVaxCA",
-  "changelog": "Sua loi bot khong tra loi khi Card quang cao (Ad ID / post_attachments, VD: HP125) nam sau tin nhan khach hang, luu Ad Card dang SYSTEM truoc khi rep de khop dung ma SP va khong khoa nham AI",
+  "version": "1.1.9",
+  "released_at": "2026-12-12T19:03:35.143059+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.9/pancake_ai_sale-v1.1.9.zip",
+  "sha256": "a2f3a00c4b20ad1513685cb3da335018033b42e0418209951117a65a12a7cc4b",
+  "signature": "tdCRMWADiazUFmxjlEOkfs-5SyrGUlPhUnnWhZ85c6JmP4TBL71Ire0GBfE3jyLHKonjYGh5a0t5Z6IO0NKgBg",
+  "changelog": "Them da nguon AI du phong tu xoay vong & cooldown khi het quota 429/het token (kem 7 mau Free: Gemini 3.5 Flash Lite, Groq, Mistral, Cerebras, NVIDIA NIM, OpenRouter, GitHub Models) va ep ket noi IPv4 sua loi timeout tren Windows",
   "min_updater_version": "1.0.0"
 }

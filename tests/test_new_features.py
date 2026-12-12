@@ -1736,3 +1736,225 @@ async def test_ad_card_after_customer_message_still_replies_with_hp125(db_sessio
 
     sc = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_maylin_hp125"))).scalar_one_or_none()
     assert sc is None or not sc.staff_active
+
+
+@pytest.mark.asyncio
+async def test_ai_providers_fallback_on_429_and_cooldown(tmp_path, monkeypatch):
+    from app.config import save_fallback_providers
+    from app.services.ai_engine import AIEngine, settings as ai_settings
+
+    prov_file = tmp_path / "ai_providers.json"
+    monkeypatch.setattr("app.config.AI_PROVIDERS_FILE", prov_file)
+    monkeypatch.setattr(ai_settings, "OPENAI_API_KEY", "sk-primary-1234567890")
+    monkeypatch.setattr(ai_settings, "OPENAI_API_KEYS", "")
+    monkeypatch.setattr(ai_settings, "OPENAI_BASE_URL", "https://primary.example.com/v1")
+    monkeypatch.setattr(ai_settings, "OPENAI_MODEL", "primary-model")
+
+    save_fallback_providers([
+        {
+            "id": "groq_bak",
+            "name": "Groq Backup",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "gsk_backup_9999999999",
+            "model": "openai/gpt-oss-120b",
+            "enabled": True,
+        }
+    ], path=prov_file)
+
+    engine = AIEngine()
+    called_keys: list[str] = []
+
+    async def fake_chat_complete(
+        model_name, messages, max_tokens, temperature, json_mode=False, api_key="", base_url=None
+    ):
+        called_keys.append(api_key)
+        if api_key == "sk-primary-1234567890":
+            raise RuntimeError("429 Too Many Requests - rate_limit exceeded")
+        return "OK từ nguồn dự phòng"
+
+    monkeypatch.setattr(engine, "_chat_complete", fake_chat_complete)
+
+    # Lần 1: Gọi primary gặp 429 → tự chuyển sang groq_bak & đưa primary vào cooldown
+    reply1, used_model1 = await engine._chat_with_fallback(
+        messages=[{"role": "user", "content": "Xin chào"}],
+        max_tokens=50,
+        temperature=0.5,
+    )
+    assert reply1 == "OK từ nguồn dự phòng"
+    assert used_model1 == "openai/gpt-oss-120b"
+    assert called_keys == ["sk-primary-1234567890", "gsk_backup_9999999999"]
+
+    # Kiểm tra trạng thái cooldown của primary & stats của groq_bak
+    all_provs = ai_settings.get_ai_providers()
+    assert len(all_provs) == 2
+    assert engine.get_provider_runtime_status(all_provs[0])["status"] == "cooldown"
+    assert engine.get_provider_runtime_status(all_provs[0])["cooldown_remaining_sec"] > 0
+    assert engine.get_provider_runtime_status(all_provs[1])["status"] == "ready"
+    assert engine.get_provider_runtime_status(all_provs[1])["ok_count"] == 1
+
+    # Lần 2: Primary đang cooldown → bỏ qua primary, gọi thẳng groq_bak
+    called_keys.clear()
+    reply2, _ = await engine._chat_with_fallback(
+        messages=[{"role": "user", "content": "Còn hàng không?"}],
+        max_tokens=50,
+        temperature=0.5,
+    )
+    assert reply2 == "OK từ nguồn dự phòng"
+    assert called_keys == ["gsk_backup_9999999999"]
+
+
+@pytest.mark.asyncio
+async def test_ai_providers_vision_400_skips_without_text_cooldown(tmp_path, monkeypatch):
+    from app.config import save_fallback_providers
+    from app.services.ai_engine import AIEngine, settings as ai_settings
+
+    prov_file = tmp_path / "ai_providers.json"
+    monkeypatch.setattr("app.config.AI_PROVIDERS_FILE", prov_file)
+    monkeypatch.setattr(ai_settings, "OPENAI_API_KEY", "gsk_text_only_12345678")
+    monkeypatch.setattr(ai_settings, "OPENAI_API_KEYS", "")
+    monkeypatch.setattr(ai_settings, "OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setattr(ai_settings, "OPENAI_MODEL", "openai/gpt-oss-120b")
+
+    save_fallback_providers([
+        {
+            "id": "gemini_vision",
+            "name": "Gemini Vision",
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "api_key": "AIzaSyVisionKey12345678",
+            "model": "gemini-2.5-flash-lite",
+            "enabled": True,
+        }
+    ], path=prov_file)
+
+    engine = AIEngine()
+    calls: list[tuple[str, str]] = []
+
+    async def fake_chat_complete(
+        model_name, messages, max_tokens, temperature, json_mode=False, api_key="", base_url=None
+    ):
+        is_img = isinstance(messages[-1].get("content"), list)
+        calls.append((api_key, "vision" if is_img else "text"))
+        if is_img and api_key == "gsk_text_only_12345678":
+            raise RuntimeError("400 Bad Request: model does not support image_url / vision input")
+        return "Đã xử lý"
+
+    monkeypatch.setattr(engine, "_chat_complete", fake_chat_complete)
+
+    # Gọi Vision → nguồn #1 báo 400 không hỗ trợ ảnh → nhảy sang Gemini Vision
+    res_vis, model_vis = await engine._chat_with_fallback(
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Xem ảnh"},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA="}},
+            ],
+        }],
+        max_tokens=100,
+        temperature=0.2,
+    )
+    assert res_vis == "Đã xử lý"
+    assert model_vis == "gemini-2.5-flash-lite"
+
+    # Nguồn #1 KHÔNG bị cooldown cho chat chữ bình thường
+    primary_prov = ai_settings.get_ai_providers()[0]
+    assert engine.get_provider_runtime_status(primary_prov)["status"] == "ready"
+
+    calls.clear()
+    res_txt, model_txt = await engine._chat_with_fallback(
+        messages=[{"role": "user", "content": "Giá bao nhiêu?"}],
+        max_tokens=50,
+        temperature=0.5,
+    )
+    assert res_txt == "Đã xử lý"
+    assert model_txt == "openai/gpt-oss-120b"
+    assert calls == [("gsk_text_only_12345678", "text")]
+
+
+def test_ai_providers_api_crud_and_key_masking(tmp_path, monkeypatch):
+    from app.main import app
+    from app.config import load_fallback_providers
+    from app.services.ai_engine import ai_engine
+
+    prov_file = tmp_path / "ai_providers.json"
+    monkeypatch.setattr("app.config.AI_PROVIDERS_FILE", prov_file)
+    ai_engine.reset_clients()
+
+    with TestClient(app) as client:
+        # 1. PUT lưu 2 nguồn mới
+        r_put = client.put("/api/system/ai-providers", json={
+            "providers": [
+                {
+                    "id": "",
+                    "name": "Groq Free",
+                    "base_url": "https://api.groq.com/openai/v1",
+                    "model": "openai/gpt-oss-120b",
+                    "api_key": "gsk_super_secret_abcd1234",
+                    "enabled": True,
+                },
+                {
+                    "id": "mistral_1",
+                    "name": "Mistral Free",
+                    "base_url": "https://api.mistral.ai/v1",
+                    "model": "mistral-small-latest",
+                    "api_key": "mst_secret_key_xyz9876",
+                    "enabled": True,
+                },
+            ]
+        })
+        assert r_put.status_code == 200
+        d_put = r_put.json()
+        assert d_put["success"] is True
+        assert len(d_put["providers"]) == 2
+        saved_groq_id = d_put["providers"][0]["id"]
+        assert saved_groq_id.startswith("prov_")
+
+        # 2. GET phải che key, không lộ raw secret
+        r_get = client.get("/api/system/ai-providers")
+        assert r_get.status_code == 200
+        d_get = r_get.json()
+        assert len(d_get["presets"]) >= 7
+        assert len(d_get["providers"]) == 2
+        assert d_get["providers"][0]["api_key_masked"] == "gsk_...1234"
+        assert "gsk_super_secret_abcd1234" not in r_get.text
+        assert "mst_secret_key_xyz9876" not in r_get.text
+
+        # 3. PUT đổi tên & xóa 1 nguồn, để trống api_key của nguồn còn lại → phải giữ nguyên key cũ
+        r_upd = client.put("/api/system/ai-providers", json={
+            "providers": [
+                {
+                    "id": saved_groq_id,
+                    "name": "Groq Renamed",
+                    "base_url": "https://api.groq.com/openai/v1",
+                    "model": "openai/gpt-oss-120b",
+                    "api_key": "",
+                    "enabled": True,
+                }
+            ]
+        })
+        assert r_upd.status_code == 200
+        stored = load_fallback_providers(prov_file)
+        assert len(stored) == 1
+        assert stored[0]["name"] == "Groq Renamed"
+        assert stored[0]["api_key"] == "gsk_super_secret_abcd1234"
+
+        # 4. POST /api/system/ai-providers/test kiểm tra 1 nguồn & giữ key cũ nếu api_key trống
+        async def fake_chat_ok(model_name, messages, max_tokens, temperature, json_mode=False, api_key="", base_url=None):
+            assert api_key == "gsk_super_secret_abcd1234"
+            return "ok", model_name
+
+        monkeypatch.setattr(ai_engine, "_chat_complete", fake_chat_ok)
+        r_test = client.post("/api/system/ai-providers/test", json={
+            "provider": {
+                "id": saved_groq_id,
+                "name": "Groq Renamed",
+                "base_url": "https://api.groq.com/openai/v1",
+                "model": "openai/gpt-oss-120b",
+                "api_key": "",
+            }
+        })
+        assert r_test.status_code == 200
+        d_test = r_test.json()
+        assert d_test["ok_count"] == 1
+        assert d_test["results"][0]["success"] is True
+
+    ai_engine.reset_clients()

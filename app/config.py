@@ -2,11 +2,136 @@
 Cấu hình hệ thống Pancake AI Sale
 Đọc từ file .env - không hardcode bất kỳ secret nào
 """
+import json
 import os
+import secrets
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+AI_PROVIDERS_FILE = Path(__file__).resolve().parent.parent / "data" / "ai_providers.json"
+
+AI_PROVIDER_PRESETS: list[dict] = [
+    {
+        "key": "gemini",
+        "name": "Google AI Studio (Gemini Free)",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "model": "gemini-3.5-flash-lite",
+        "signup_url": "https://aistudio.google.com/apikey",
+    },
+    {
+        "key": "groq",
+        "name": "Groq (Free - Siêu nhanh)",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "openai/gpt-oss-120b",
+        "signup_url": "https://console.groq.com/keys",
+    },
+    {
+        "key": "mistral",
+        "name": "Mistral AI (Free Experiment)",
+        "base_url": "https://api.mistral.ai/v1",
+        "model": "mistral-small-latest",
+        "signup_url": "https://console.mistral.ai/",
+    },
+    {
+        "key": "cerebras",
+        "name": "Cerebras (Free ~1M tok/ngày)",
+        "base_url": "https://api.cerebras.ai/v1",
+        "model": "gpt-oss-120b",
+        "signup_url": "https://cloud.cerebras.ai/",
+    },
+    {
+        "key": "nvidia",
+        "name": "NVIDIA NIM (Free Dev)",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "model": "meta/llama-3.3-70b-instruct",
+        "signup_url": "https://build.nvidia.com",
+    },
+    {
+        "key": "openrouter",
+        "name": "OpenRouter (:free)",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openrouter/auto",
+        "signup_url": "https://openrouter.ai/keys",
+    },
+    {
+        "key": "github",
+        "name": "GitHub Models (Free)",
+        "base_url": "https://models.github.ai/inference",
+        "model": "openai/gpt-4o-mini",
+        "signup_url": "https://github.com/settings/tokens",
+    },
+]
+
+
+def mask_api_key(key: str) -> str:
+    """Che bớt API key khi hiển thị ra Dashboard."""
+    k = (key or "").strip()
+    if not k:
+        return ""
+    if len(k) >= 10:
+        return f"{k[:4]}...{k[-4:]}"
+    return "****"
+
+
+def load_fallback_providers(path: Optional[Path] = None) -> list[dict]:
+    """Đọc danh sách nguồn AI dự phòng từ file JSON."""
+    target = path or AI_PROVIDERS_FILE
+    if not target.exists():
+        return []
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    result: list[dict] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or f"prov_{idx + 1}").strip()
+        result.append({
+            "id": pid,
+            "name": str(item.get("name") or f"Dự phòng #{idx + 1}").strip(),
+            "base_url": str(item.get("base_url") or "").strip(),
+            "api_key": str(item.get("api_key") or "").strip(),
+            "model": str(item.get("model") or "").strip(),
+            "enabled": bool(item.get("enabled", True)),
+        })
+    return result
+
+
+def save_fallback_providers(providers: list[dict], path: Optional[Path] = None) -> list[dict]:
+    """Lưu danh sách nguồn AI dự phòng ra JSON (giữ nguyên api_key cũ nếu để trống)."""
+    target = path or AI_PROVIDERS_FILE
+    existing_by_id = {p["id"]: p.get("api_key", "") for p in load_fallback_providers(target)}
+    cleaned: list[dict] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(providers or []):
+        if not isinstance(item, dict):
+            continue
+        pid = str(item.get("id") or "").strip()
+        if not pid or pid in seen_ids:
+            pid = f"prov_{secrets.token_hex(4)}"
+        seen_ids.add(pid)
+        raw_key = str(item.get("api_key") or "").strip()
+        api_key = raw_key if raw_key else existing_by_id.get(pid, "")
+        cleaned.append({
+            "id": pid,
+            "name": str(item.get("name") or f"Dự phòng #{idx + 1}").strip(),
+            "base_url": str(item.get("base_url") or "").strip(),
+            "api_key": api_key,
+            "model": str(item.get("model") or "").strip(),
+            "enabled": bool(item.get("enabled", True)),
+        })
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "w", encoding="utf-8") as f:
+        json.dump(cleaned, f, ensure_ascii=False, indent=2)
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -19,7 +144,7 @@ class Settings(BaseSettings):
 
     # ── App ──────────────────────────────────────────────────────────────
     APP_NAME: str = "Pancake AI Sale"
-    APP_VERSION: str = "1.1.8"
+    APP_VERSION: str = "1.1.9"
     DEBUG: bool = False
 
     @field_validator("DEBUG", mode="before")
@@ -129,9 +254,52 @@ class Settings(BaseSettings):
                 keys.append(clean)
         return keys
 
+    def get_ai_providers(self) -> list[dict]:
+        """Trả về toàn bộ nguồn AI đang bật (chính từ .env + dự phòng từ JSON), bỏ trùng."""
+        providers: list[dict] = []
+        seen: set[tuple[str, str, str]] = set()
+
+        primary_base = (self.OPENAI_BASE_URL or "").strip()
+        primary_model = (self.OPENAI_MODEL or "gpt-4o-mini").strip()
+        for idx, k in enumerate(self.get_openai_api_keys()):
+            sig = (primary_base.rstrip("/").lower(), k, primary_model)
+            if sig not in seen:
+                seen.add(sig)
+                providers.append({
+                    "id": f"primary_{idx + 1}",
+                    "name": f"Chính #{idx + 1}",
+                    "base_url": primary_base,
+                    "api_key": k,
+                    "model": primary_model,
+                    "is_primary": True,
+                    "key_index": idx,
+                })
+
+        for p in load_fallback_providers():
+            if not p.get("enabled", True):
+                continue
+            k = (p.get("api_key") or "").strip()
+            m = (p.get("model") or "").strip()
+            b = (p.get("base_url") or "").strip()
+            if not k or k.startswith("your_") or not m:
+                continue
+            sig = (b.rstrip("/").lower(), k, m)
+            if sig not in seen:
+                seen.add(sig)
+                providers.append({
+                    "id": p["id"],
+                    "name": p["name"] or p["id"],
+                    "base_url": b,
+                    "api_key": k,
+                    "model": m,
+                    "is_primary": False,
+                })
+
+        return providers
+
     @property
     def is_openai_configured(self) -> bool:
-        return bool(self.get_openai_api_keys())
+        return bool(self.get_ai_providers())
 
     @property
     def is_telegram_configured(self) -> bool:
@@ -143,7 +311,7 @@ class Settings(BaseSettings):
             missing.append("PANCAKE_PAGE_ACCESS_TOKEN")
         if not self.PANCAKE_PAGE_ID:
             missing.append("PANCAKE_PAGE_ID")
-        if not self.OPENAI_API_KEY:
+        if not self.is_openai_configured:
             missing.append("OPENAI_API_KEY")
         if not self.TELEGRAM_BOT_TOKEN:
             missing.append("TELEGRAM_BOT_TOKEN")
