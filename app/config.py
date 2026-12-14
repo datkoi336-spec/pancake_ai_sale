@@ -17,49 +17,49 @@ AI_PROVIDERS_FILE = Path(__file__).resolve().parent.parent / "data" / "ai_provid
 AI_PROVIDER_PRESETS: list[dict] = [
     {
         "key": "gemini",
-        "name": "Google AI Studio (Gemini Free)",
+        "name": "Google AI Studio (Gemini)",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "model": "gemini-3.5-flash-lite",
         "signup_url": "https://aistudio.google.com/apikey",
     },
     {
         "key": "groq",
-        "name": "Groq (Free - Siêu nhanh)",
+        "name": "Groq (Siêu nhanh)",
         "base_url": "https://api.groq.com/openai/v1",
         "model": "openai/gpt-oss-120b",
         "signup_url": "https://console.groq.com/keys",
     },
     {
         "key": "mistral",
-        "name": "Mistral AI (Free Experiment)",
+        "name": "Mistral AI",
         "base_url": "https://api.mistral.ai/v1",
         "model": "mistral-small-latest",
         "signup_url": "https://console.mistral.ai/",
     },
     {
         "key": "cerebras",
-        "name": "Cerebras (Free ~1M tok/ngày)",
+        "name": "Cerebras (~1M tok/ngày)",
         "base_url": "https://api.cerebras.ai/v1",
         "model": "gpt-oss-120b",
         "signup_url": "https://cloud.cerebras.ai/",
     },
     {
         "key": "nvidia",
-        "name": "NVIDIA NIM (Free Dev)",
+        "name": "NVIDIA NIM",
         "base_url": "https://integrate.api.nvidia.com/v1",
         "model": "meta/llama-3.3-70b-instruct",
         "signup_url": "https://build.nvidia.com",
     },
     {
         "key": "openrouter",
-        "name": "OpenRouter (:free)",
+        "name": "OpenRouter",
         "base_url": "https://openrouter.ai/api/v1",
         "model": "openrouter/auto",
         "signup_url": "https://openrouter.ai/keys",
     },
     {
         "key": "github",
-        "name": "GitHub Models (Free)",
+        "name": "GitHub Models",
         "base_url": "https://models.github.ai/inference",
         "model": "openai/gpt-4o-mini",
         "signup_url": "https://github.com/settings/tokens",
@@ -144,7 +144,7 @@ class Settings(BaseSettings):
 
     # ── App ──────────────────────────────────────────────────────────────
     APP_NAME: str = "Pancake AI Sale"
-    APP_VERSION: str = "1.1.9"
+    APP_VERSION: str = "1.1.10"
     DEBUG: bool = False
 
     @field_validator("DEBUG", mode="before")
