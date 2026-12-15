@@ -25,6 +25,25 @@ settings = get_settings()
 
 class ConversationService:
 
+    DEFAULT_PRICE_QUOTE_FOOTER = (
+        "ລົບກວນຂໍເບີໂທ ແລະ ທີ່ຢູ່ຂອງທ່ານແດ່ເດີ້ ເພື່ອທາງຮ້ານຈະໄດ້ຈັດສົ່ງສິນຄ້າໃຫ້ທ່ານໄດ້ຖືກຕ້ອງ ຂອບໃຈຫຼາຍໆເດີ້ ❤️\n"
+        "ມີເກັບປາຍທາງ ແລະ ຟຮີຄ່າສົ່ງເຈົ້າ  ( ບໍລິສັດ ຢູນິເທວ, ອານຸສິດ ແລະ ຮຸ່ງອາລຸນ )"
+    )
+
+    @staticmethod
+    def _is_price_quote_reply(text: str) -> bool:
+        """Kiểm tra câu trả lời AI có chứa báo giá sản phẩm để nối thêm câu mặc định xin SĐT + địa chỉ + COD/freeship."""
+        raw = (text or "").strip()
+        if not raw or "ລົບກວນຂໍເບີໂທ ແລະ ທີ່ຢູ່ຂອງທ່ານແດ່ເດີ້" in raw:
+            return False
+        clean = raw.replace("*", "").replace("_", "")
+        patterns = (
+            r"(?:^|\D)\d{1,3}(?:[.,]\d{3})+\s*(?:ກີບ|ກິບ|kip|k\b|ບາດ|baht|vnd|₫|đ)",
+            r"ລາຄາ\s*[:\-]?\s*\d[\d.,]*",
+            r"(?:^|\D)\d{2,4}\s*(?:ກີບ|ກິບ|kip|k\b|ພັນ|ແສນ)",
+        )
+        return any(re.search(pat, clean, re.IGNORECASE) for pat in patterns)
+
     async def get_or_create_conversation(
         self,
         db: AsyncSession,
@@ -824,8 +843,24 @@ class ConversationService:
 
                 try:
                     await pancake_inbox.send_message(pancake_conversation_id, audio_reply)
-                    await staff_control.record_ai_sent(pancake_conversation_id, sent_texts=[audio_reply])
+                    sent_audio_texts = [audio_reply]
                     await self.save_message(db, conv, MessageSender.AI, audio_reply)
+                    if (
+                        transcript
+                        and not ai_res.get("is_escalate")
+                        and (lang == Language.LAO or settings.FORCE_LAO_ONLY)
+                        and self._is_price_quote_reply(audio_reply)
+                    ):
+                        await pancake_inbox.send_message(
+                            pancake_conversation_id, self.DEFAULT_PRICE_QUOTE_FOOTER
+                        )
+                        sent_audio_texts.append(self.DEFAULT_PRICE_QUOTE_FOOTER)
+                        await self.save_message(
+                            db, conv, MessageSender.AI, self.DEFAULT_PRICE_QUOTE_FOOTER
+                        )
+                    await staff_control.record_ai_sent(
+                        pancake_conversation_id, sent_texts=sent_audio_texts
+                    )
                     msg.processed = True
                     await db.commit()
                     logger.info(f"🎙️ Đã phản hồi tin nhắn thoại cho {pancake_conversation_id}")
@@ -950,10 +985,7 @@ class ConversationService:
                 import os
                 lang = Language.LAO if settings.FORCE_LAO_ONLY else ai_engine.detect_language(message_text)
                 conv.detected_language = lang
-                delivery_reply = (
-                    "ລົບກວນຂໍເບີໂທ ແລະ ທີ່ຢູ່ຂອງທ່ານແດ່ເດີ້ ເພື່ອທາງຮ້ານຈະໄດ້ຈັດສົ່ງສິນຄ້າໃຫ້ທ່ານໄດ້ຖືກຕ້ອງ ຂອບໃຈຫຼາຍໆເດີ້ ❤️\n"
-                    "ມີເກັບປາຍທາງ ແລະ ຟຮີຄ່າສົ່ງເຈົ້າ  ( ບໍລິສັດ ຢູນິເທວ, ອານຸສິດ ແລະ ຮຸ່ງອາລຸນ )"
-                )
+                delivery_reply = self.DEFAULT_PRICE_QUOTE_FOOTER
                 root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
                 img_path = os.path.join(root_dir, "data", "commitment_delivery.jpg")
                 content_urls = [img_path] if os.path.exists(img_path) else None
@@ -1107,10 +1139,25 @@ class ConversationService:
                         )
                     else:
                         await pancake_inbox.send_message(pancake_conversation_id, reply_text)
-                    await staff_control.record_ai_sent(pancake_conversation_id)
+                    sent_ai_texts = [reply_text]
                     # Lưu tin AI vào DB
                     await self.save_message(
                         db, conv, MessageSender.AI, reply_text
+                    )
+                    if (
+                        not is_escalate
+                        and (lang == Language.LAO or settings.FORCE_LAO_ONLY)
+                        and self._is_price_quote_reply(reply_text)
+                    ):
+                        await pancake_inbox.send_message(
+                            pancake_conversation_id, self.DEFAULT_PRICE_QUOTE_FOOTER
+                        )
+                        sent_ai_texts.append(self.DEFAULT_PRICE_QUOTE_FOOTER)
+                        await self.save_message(
+                            db, conv, MessageSender.AI, self.DEFAULT_PRICE_QUOTE_FOOTER
+                        )
+                    await staff_control.record_ai_sent(
+                        pancake_conversation_id, sent_texts=sent_ai_texts
                     )
                     await db.commit()
                 except PancakeAPIError as e:

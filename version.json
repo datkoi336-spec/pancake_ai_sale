@@ -1,9 +1,9 @@
 {
-  "version": "1.1.10",
-  "released_at": "2026-12-14T03:17:36.388339+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.10/pancake_ai_sale-v1.1.10.zip",
-  "sha256": "f86cd6b94ea3c037a5843124d0c82b32b27404ec2961ded0adda4147dd3934b9",
-  "signature": "1E4Tk1y3dPt6yeBtzkoLkuQdkIwHvbqJa_sxa9hS-614hobWX3t2-PVzci0ieZ5UJDjSwMhlhpL6dk_psF50Bw",
-  "changelog": "Xoa chu Free tren giao dien nut them nhanh nguon AI du phong",
+  "version": "1.1.11",
+  "released_at": "2026-12-15T12:52:25.029756+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.11/pancake_ai_sale-v1.1.11.zip",
+  "sha256": "6f5986fcb64ef69974f78d3fe9ce96380b9e9906a50304e6e4cde9a265c74148",
+  "signature": "9Dvc-v8HIk3B91xyfv8G4Aqu0q2qUiuA_1TAmOSMoqRpJZwli5VhzHy-DV1XHMTsXWgs8O7hbugDRf_jZOTjAg",
+  "changelog": "Tu dong gui cau mac dinh xin SDT/dia chi & COD/freeship sau tin bao gia, khoa mat khau quan tri phan Cau hinh AI & Nguon AI du phong moi phien mo tool, va sua loi tra loi rong cua model suy luan (Groq gpt-oss-120b / OpenRouter) khi xoay vong",
   "min_updater_version": "1.0.0"
 }

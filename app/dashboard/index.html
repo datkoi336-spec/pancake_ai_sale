@@ -1167,6 +1167,25 @@
       </div>
     </details>
   </div>
+  <div id="ai-lock-card" class="card" style="margin-bottom:16px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <h3 style="font-size:16px;margin:0">🔒 Cấu hình AI &amp; Nguồn AI dự phòng (Đã khóa)</h3>
+      <span class="badge badge-info">Yêu cầu mật khẩu quản trị</span>
+    </div>
+    <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">
+      Nhập mật khẩu quản trị để mở khóa 1 lần cho phiên hiện tại. Mỗi lần mở lại tool sẽ tự động khóa lại.
+    </p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <input id="ai-admin-password" type="password" placeholder="Nhập mật khẩu quản trị..." style="max-width:260px;flex:1" onkeydown="if(event.key==='Enter'){event.preventDefault();unlockAiAdminSection();}">
+      <button type="button" id="btn-unlock-ai-admin" class="btn btn-primary" onclick="unlockAiAdminSection()">🔓 Mở khóa</button>
+      <span id="ai-admin-unlock-error" style="font-size:13px;color:var(--danger)"></span>
+    </div>
+  </div>
+  <div id="ai-protected-section" style="display:none">
+    <div class="card" style="margin-bottom:12px;padding:10px 16px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <span style="font-size:13px;color:var(--success);font-weight:600">🔓 Đã mở khóa cấu hình AI cho phiên hiện tại</span>
+      <button type="button" class="btn btn-outline btn-sm" onclick="lockAiAdminSection()">🔒 Khóa lại</button>
+    </div>
   <div class="card" style="margin-bottom:16px">
     <h3 style="margin-bottom:8px;font-size:16px">🤖 Cấu hình AI (Gemini / OpenAI) &amp; Telegram</h3>
     <p style="font-size:13px;color:var(--text-muted);margin-bottom:14px">
@@ -1223,6 +1242,7 @@
       <span id="ai-providers-status" style="font-size:13px"></span>
     </div>
     <div id="ai-providers-test-results" style="margin-top:10px"></div>
+  </div>
   </div>
   <div class="card" style="margin-bottom:16px">
     <h3 style="margin-bottom:8px;font-size:16px">🔐 Cấu hình kết nối &amp; Bảo mật (SECRET_KEY / Pancake)</h3>
@@ -1430,7 +1450,16 @@ function loadPage(page) {
   else if (page === 'orders') loadOrders();
   else if (page === 'products') loadProducts();
   else if (page === 'logs') loadLogs();
-  else if (page === 'settings') { loadFollowupSettings(); loadCommentSettings(); loadSystemConfigForm(); loadAiProviders(); }
+  else if (page === 'settings') {
+    loadFollowupSettings();
+    loadCommentSettings();
+    loadSystemConfigForm();
+    if (_aiAdminToken) {
+      loadAiProviders();
+    } else {
+      lockAiAdminSection(true);
+    }
+  }
 }
 
 // ── API helpers ─────────────────────────────────────────────────────────────
@@ -2085,7 +2114,7 @@ function generateRandomSecret(inputId) {
 }
 
 async function loadSystemConfigForm() {
-  const cfg = await apiFetch('/api/system/config');
+  const cfg = await apiFetch('/api/system/config', { headers: _aiAdminHeaders() });
   if (!cfg) return;
   document.getElementById('cfg-secret-key').value = cfg.secret_key || '';
   document.getElementById('cfg-page-token').value = cfg.pancake_page_access_token || '';
@@ -2106,16 +2135,91 @@ async function loadSystemConfigForm() {
   }
 }
 
+let _aiAdminToken = '';
 let _aiProvidersState = [];
 let _aiPresetsList = [];
+
+function _aiAdminHeaders() {
+  return _aiAdminToken ? { 'X-AI-Admin-Token': _aiAdminToken } : {};
+}
+
+async function unlockAiAdminSection() {
+  const pwdInput = document.getElementById('ai-admin-password');
+  const errEl = document.getElementById('ai-admin-unlock-error');
+  const btn = document.getElementById('btn-unlock-ai-admin');
+  const lockCard = document.getElementById('ai-lock-card');
+  const protSec = document.getElementById('ai-protected-section');
+  const password = (pwdInput?.value || '');
+  if (errEl) errEl.textContent = '';
+  if (!password) {
+    if (errEl) errEl.textContent = 'Vui lòng nhập mật khẩu.';
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Đang kiểm tra...'; }
+  try {
+    const resp = await fetch('/api/system/ai-admin-unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.unlocked || !data.token) {
+      if (errEl) errEl.textContent = '❌ ' + (data.detail || 'Mật khẩu không đúng');
+      return;
+    }
+    _aiAdminToken = data.token;
+    if (pwdInput) pwdInput.value = '';
+    if (lockCard) lockCard.style.display = 'none';
+    if (protSec) protSec.style.display = 'block';
+    await loadSystemConfigForm();
+    await loadAiProviders();
+  } catch (e) {
+    if (errEl) errEl.textContent = '❌ Lỗi kết nối server';
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '🔓 Mở khóa'; }
+  }
+}
+
+async function lockAiAdminSection(skipApi = false) {
+  const tok = _aiAdminToken;
+  _aiAdminToken = '';
+  if (!skipApi && tok) {
+    fetch('/api/system/ai-admin-lock', {
+      method: 'POST',
+      headers: { 'X-AI-Admin-Token': tok },
+    }).catch(() => {});
+  }
+  _aiProvidersState = [];
+  const listEl = document.getElementById('ai-providers-list');
+  if (listEl) listEl.innerHTML = '';
+  const testEl = document.getElementById('ai-providers-test-results');
+  if (testEl) testEl.innerHTML = '';
+  const statusEl = document.getElementById('ai-providers-status');
+  if (statusEl) statusEl.textContent = '';
+  const pwdInput = document.getElementById('ai-admin-password');
+  if (pwdInput) pwdInput.value = '';
+  const errEl = document.getElementById('ai-admin-unlock-error');
+  if (errEl) errEl.textContent = '';
+  const protSec = document.getElementById('ai-protected-section');
+  if (protSec) protSec.style.display = 'none';
+  const lockCard = document.getElementById('ai-lock-card');
+  if (lockCard) lockCard.style.display = 'block';
+}
 
 async function loadAiProviders() {
   const listEl = document.getElementById('ai-providers-list');
   const badgeEl = document.getElementById('ai-providers-badge');
   const presetsEl = document.getElementById('ai-presets-bar');
-  if (!listEl) return;
+  if (!listEl || !_aiAdminToken) return;
 
-  const data = await apiFetch('/api/system/ai-providers');
+  const resp = await fetch('/api/system/ai-providers', {
+    headers: _aiAdminHeaders(),
+  });
+  if (resp.status === 403) {
+    lockAiAdminSection(true);
+    return;
+  }
+  const data = resp.ok ? await resp.json().catch(() => null) : null;
   if (!data) {
     if (badgeEl) badgeEl.textContent = 'Lỗi tải dữ liệu';
     return;
@@ -2278,9 +2382,13 @@ async function saveAiProviders() {
   }));
   const resp = await fetch('/api/system/ai-providers', {
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ..._aiAdminHeaders() },
     body: JSON.stringify({ providers: payloadProviders }),
   });
+  if (resp.status === 403) {
+    lockAiAdminSection(true);
+    return;
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     if (statusEl) {
@@ -2307,7 +2415,7 @@ async function testSingleAiProvider(idx) {
   el.textContent = '⏳ Đang test...';
   const resp = await fetch('/api/system/ai-providers/test', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ..._aiAdminHeaders() },
     body: JSON.stringify({
       provider: {
         id: p.id || '',
@@ -2318,6 +2426,10 @@ async function testSingleAiProvider(idx) {
       },
     }),
   });
+  if (resp.status === 403) {
+    lockAiAdminSection(true);
+    return;
+  }
   const data = await resp.json().catch(() => ({}));
   const r = (data.results && data.results[0]) || null;
   if (!resp.ok || !r) {
@@ -2333,7 +2445,16 @@ async function testAllAiProviders() {
   const box = document.getElementById('ai-providers-test-results');
   const statusEl = document.getElementById('ai-providers-status');
   if (box) box.innerHTML = '<div style="font-size:12px;color:var(--text-muted)">⏳ Đang test toàn bộ nguồn AI...</div>';
-  const data = await apiFetch('/api/system/ai-providers/test', { method: 'POST', body: '{}' });
+  const resp = await fetch('/api/system/ai-providers/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ..._aiAdminHeaders() },
+    body: '{}',
+  });
+  if (resp.status === 403) {
+    lockAiAdminSection(true);
+    return;
+  }
+  const data = resp.ok ? await resp.json().catch(() => null) : null;
   if (!data) {
     if (box) box.innerHTML = '<div class="alert alert-danger">Không thể kiểm tra danh sách nguồn AI</div>';
     return;
@@ -2367,9 +2488,13 @@ async function saveAiTelegramConfig() {
   };
   const resp = await fetch('/api/system/ai-telegram-config', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ..._aiAdminHeaders() },
     body: JSON.stringify(payload),
   });
+  if (resp.status === 403) {
+    lockAiAdminSection(true);
+    return;
+  }
   const data = await resp.json();
   if (!resp.ok) {
     statusEl.style.color = 'var(--danger)';

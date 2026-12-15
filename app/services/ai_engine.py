@@ -66,6 +66,7 @@ SYSTEM_PROMPT_LAO = """ທ່ານແມ່ນພະນັກງານຂາຍ
 ກົດລະບຽບ:
 - ຕອບເປັນພາສາລາວເທົ່ານັ້ນ (ຫ້າມພາສາຫວຽດ), ສຸພາບ, ສັ້ນ, ກົງຄຳຖາມ.
 - ຕອບກົງຈຸດສິນຄ້າທີ່ລູກຄ້າຖາມ, ເນັ້ນຈຸດເດັ່ນ/ຄຸນນະພາບ/ໂປຣໂມຊັ່ນ (ສົ່ງຟຣີ, ເກັບປາຍທາງ, ກວດເຄື່ອງກ່ອນຈ່າຍ) ແລະ ກະຕຸ້ນໃຫ້ລູກຄ້າຕັດສິນໃຈສັ່ງຊື້ຢ່າງເປັນທຳມະຊາດ.
+- ເມື່ອແຈ້ງລາຄາສິນຄ້າ: ແຈ້ງລາຄາ + ຈຸດເດັ່ນ/ໂປຣໂມຊັ່ນໃຫ້ຊັດເຈນ, ບໍ່ຕ້ອງຂຽນປະໂຫຍກຂໍເບີໂທ/ທີ່ຢູ່ຊ້ຳໃນຂໍ້ຄວາມນີ້ (ລະບົບຈະສົ່ງຂໍ້ຄວາມຂໍເບີໂທ ແລະ ທີ່ຢູ່ມາດຕະຖານຕໍ່ທ້າຍໃຫ້ອັດຕະໂນມັດ).
 - ອີງໃສ່ຂໍ້ມູນສິນຄ້າໃນລະບົບ ຫຼື ລາຄາທີ່ແຈ້ງໃນແຊັດເທົ່ານັ້ນ. **ຫ້າມເດົາ/ສ້າງ/ຫຼຸດລາຄາເອງ ແລະ ຫ້າມເອົາຊື່/ລາຄາສິນຄ້າອື່ນມາຕອບແທນເດັດຂາດ!** ບໍ່ຮູ້ຊັດເຈນ → [ESCALATE].
 - ຈື່ສະຖານະລູກຄ້າ (ສິນຄ້າ, ລາຄາ, ສີ, ຂະໜາດ, ຈຳນວນ, ທີ່ຢູ່, ເບີໂທ) ຫ້າມຖາມຊ້ຳ.
 - ຖ້າທັກທາຍຍັງບໍ່ມີສິນຄ້າ → ທັກທາຍສັ້ນໆ ຖາມຊື່/ລະຫັດ/ຮູບສິນຄ້າ (ຫ້າມເດົາຊື່ສິນຄ້າ).
@@ -251,7 +252,9 @@ class AIEngine:
                     }
                     if not prov.get("is_primary"):
                         call_kwargs["base_url"] = prov.get("base_url", "")
-                    text = await self._chat_complete(**call_kwargs)
+                    text = (await self._chat_complete(**call_kwargs) or "").strip()
+                    if not text:
+                        raise RuntimeError("AI returned empty content")
                     self._provider_cooldowns.pop(fp, None)
                     st = self._provider_stats.setdefault(
                         fp, {"ok_count": 0, "err_count": 0, "last_error": "", "last_used_at": 0.0}
@@ -292,6 +295,18 @@ class AIEngine:
                         if total_providers > 1 or p_idx < total_providers - 1:
                             break
         raise RuntimeError(str(last_err or "Không gọi được model AI nào"))
+
+    @staticmethod
+    def _is_reasoning_model(model_name: str) -> bool:
+        m = (model_name or "").strip().lower()
+        if not m:
+            return False
+        if m in ("o1", "o3", "o4"):
+            return True
+        return any(
+            tok in m
+            for tok in ("gpt-oss", "deepseek-r1", "qwen3", "qwq", "openrouter/auto", "o1-", "o3-", "o4-")
+        )
 
     async def _chat_complete(
         self,
@@ -365,15 +380,26 @@ class AIEngine:
                 return text.strip()
 
         client = self._get_client(active_key, resolved_base)
+        is_reasoning = self._is_reasoning_model(model_name)
+        effective_max_tokens = max(max_tokens, 512) if (is_reasoning and max_tokens > 10) else max_tokens
         kwargs: dict = {
             "model": model_name,
             "messages": messages,
-            "max_tokens": max_tokens,
+            "max_tokens": effective_max_tokens,
             "temperature": temperature,
         }
+        if is_reasoning and "gpt-oss" in (model_name or "").lower():
+            kwargs["reasoning_effort"] = "low"
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        response = await client.chat.completions.create(**kwargs)
+        try:
+            response = await client.chat.completions.create(**kwargs)
+        except Exception as e:
+            if "reasoning_effort" in kwargs and "reasoning_effort" in str(e).lower():
+                kwargs.pop("reasoning_effort", None)
+                response = await client.chat.completions.create(**kwargs)
+            else:
+                raise
         return (response.choices[0].message.content or "").strip()
 
     @staticmethod
@@ -1012,14 +1038,17 @@ class AIEngine:
             }
         t0 = time.perf_counter()
         try:
-            await self._chat_complete(
+            test_max = 128 if self._is_reasoning_model(model) else 16
+            reply_txt = await self._chat_complete(
                 model_name=model,
                 messages=[{"role": "user", "content": "ok"}],
-                max_tokens=5,
+                max_tokens=test_max,
                 temperature=0,
                 api_key=api_key,
                 base_url=base_url,
             )
+            if not (reply_txt or "").strip():
+                raise RuntimeError("AI returned empty content")
             ms = int(round((time.perf_counter() - t0) * 1000))
             return {
                 "success": True,

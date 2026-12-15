@@ -968,7 +968,9 @@ async def test_voice_message_transcribes_and_replies_with_ad_product(db_session)
         mock_gen.assert_awaited_once()
         assert mock_gen.await_args.kwargs["new_message"] == "ລາຄາເທົ່າໃດເຈົ້າ?"
         assert mock_gen.await_args.kwargs["matched_product"].code == "V99"
-        mock_send.assert_awaited_once_with("p_voice_1", "V99 ລາຄາ 180.000 ກີບເຈົ້າ ❤️")
+        assert mock_send.await_count == 2
+        assert mock_send.await_args_list[0].args == ("p_voice_1", "V99 ລາຄາ 180.000 ກີບເຈົ້າ ❤️")
+        assert mock_send.await_args_list[1].args == ("p_voice_1", ConversationService.DEFAULT_PRICE_QUOTE_FOOTER)
         assert voice_msg.processed is True
 
 
@@ -1880,8 +1882,27 @@ def test_ai_providers_api_crud_and_key_masking(tmp_path, monkeypatch):
     ai_engine.reset_clients()
 
     with TestClient(app) as client:
+        # 0a. Chưa mở khóa mật khẩu → các API cấu hình AI phải trả 403
+        assert client.get("/api/system/ai-providers").status_code == 403
+        assert client.put("/api/system/ai-providers", json={"providers": []}).status_code == 403
+        assert client.post("/api/system/ai-providers/test", json={}).status_code == 403
+        assert client.post("/api/system/ai-telegram-config", json={"openai_model": "x"}).status_code == 403
+
+        # 0b. Giao diện HTML không được lộ mật khẩu quản trị dạng chữ thường
+        r_dash = client.get("/dashboard")
+        assert r_dash.status_code == 200
+        assert "datk2005" not in r_dash.text
+
+        # 0c. Nhập sai mật khẩu trả 403; nhập đúng 'datk2005' trả 200 + token phiên
+        assert client.post("/api/system/ai-admin-unlock", json={"password": "wrong"}).status_code == 403
+        r_unlock = client.post("/api/system/ai-admin-unlock", json={"password": "datk2005"})
+        assert r_unlock.status_code == 200
+        d_unlock = r_unlock.json()
+        assert d_unlock["unlocked"] is True
+        admin_hdrs = {"X-AI-Admin-Token": d_unlock["token"]}
+
         # 1. PUT lưu 2 nguồn mới
-        r_put = client.put("/api/system/ai-providers", json={
+        r_put = client.put("/api/system/ai-providers", headers=admin_hdrs, json={
             "providers": [
                 {
                     "id": "",
@@ -1909,7 +1930,7 @@ def test_ai_providers_api_crud_and_key_masking(tmp_path, monkeypatch):
         assert saved_groq_id.startswith("prov_")
 
         # 2. GET phải che key, không lộ raw secret
-        r_get = client.get("/api/system/ai-providers")
+        r_get = client.get("/api/system/ai-providers", headers=admin_hdrs)
         assert r_get.status_code == 200
         d_get = r_get.json()
         assert len(d_get["presets"]) >= 7
@@ -1919,7 +1940,7 @@ def test_ai_providers_api_crud_and_key_masking(tmp_path, monkeypatch):
         assert "mst_secret_key_xyz9876" not in r_get.text
 
         # 3. PUT đổi tên & xóa 1 nguồn, để trống api_key của nguồn còn lại → phải giữ nguyên key cũ
-        r_upd = client.put("/api/system/ai-providers", json={
+        r_upd = client.put("/api/system/ai-providers", headers=admin_hdrs, json={
             "providers": [
                 {
                     "id": saved_groq_id,
@@ -1940,10 +1961,10 @@ def test_ai_providers_api_crud_and_key_masking(tmp_path, monkeypatch):
         # 4. POST /api/system/ai-providers/test kiểm tra 1 nguồn & giữ key cũ nếu api_key trống
         async def fake_chat_ok(model_name, messages, max_tokens, temperature, json_mode=False, api_key="", base_url=None):
             assert api_key == "gsk_super_secret_abcd1234"
-            return "ok", model_name
+            return "ok"
 
         monkeypatch.setattr(ai_engine, "_chat_complete", fake_chat_ok)
-        r_test = client.post("/api/system/ai-providers/test", json={
+        r_test = client.post("/api/system/ai-providers/test", headers=admin_hdrs, json={
             "provider": {
                 "id": saved_groq_id,
                 "name": "Groq Renamed",
@@ -1957,4 +1978,151 @@ def test_ai_providers_api_crud_and_key_masking(tmp_path, monkeypatch):
         assert d_test["ok_count"] == 1
         assert d_test["results"][0]["success"] is True
 
+        # 5. Khóa lại → token bị thu hồi, gọi tiếp phải trả 403
+        r_lock = client.post("/api/system/ai-admin-lock", headers=admin_hdrs)
+        assert r_lock.status_code == 200
+        assert client.get("/api/system/ai-providers", headers=admin_hdrs).status_code == 403
+
     ai_engine.reset_clients()
+
+
+@pytest.mark.asyncio
+async def test_price_quote_reply_sends_default_phone_address_footer(db_session):
+    from datetime import datetime
+    from unittest.mock import AsyncMock, patch
+    from app.services.conversation_service import ConversationService
+
+    cs = ConversationService()
+    conv = Conversation(
+        pancake_conversation_id="p_quote_footer_1",
+        page_id="page1",
+        customer_name="Khách test báo giá",
+        detected_language=Language.LAO,
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+        order_notified=False,
+    )
+    db_session.add(conv)
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    # TH1: AI trả lời báo giá (119.000 ກີບ) → gửi đủ 2 tin: (1) báo giá AI, (2) câu mặc định xin SĐT + địa chỉ + COD/freeship
+    m1 = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="1ກ້ອງລາຄາ119ແທ້ບໍ",
+        processed=False,
+        created_at=datetime.utcnow(),
+    )
+    db_session.add(m1)
+    await db_session.commit()
+    await db_session.refresh(m1)
+
+    quote_text = (
+        "ແມ່ນແລ້ວເຈົ້າ, ນ້ຳຫອມຟີໂຣໂມນ DMT96 ຮັບ 1 ກ້ອງ ລາຄາ *119.000 ກີບ* ເດີເຈົ້າ ✨\n"
+        "ສົ່ງຟຣີ, ເກັບເງິນປາຍທາງ ແລະ ກວດເຄື່ອງກ່ອນຈ່າຍໄດ້ເຈົ້າ."
+    )
+    with (
+        patch(
+            "app.services.conversation_service.ai_engine.generate_reply",
+            new=AsyncMock(return_value={
+                "reply": quote_text,
+                "language": Language.LAO,
+                "is_escalate": False,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }),
+        ),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"ok": True})) as mock_send,
+        patch("app.services.conversation_service.staff_control.record_ai_sent", new=AsyncMock()) as mock_rec,
+    ):
+        await cs._reply_to_customer_message(db_session, conv, m1, m1.content, "")
+        assert mock_send.await_count == 2
+        assert mock_send.await_args_list[0].args == ("p_quote_footer_1", quote_text)
+        assert mock_send.await_args_list[1].args == ("p_quote_footer_1", ConversationService.DEFAULT_PRICE_QUOTE_FOOTER)
+        mock_rec.assert_awaited_once_with(
+            "p_quote_footer_1",
+            sent_texts=[quote_text, ConversationService.DEFAULT_PRICE_QUOTE_FOOTER],
+        )
+
+    # TH2: AI trả lời không phải báo giá → chỉ gửi 1 tin, không gửi kèm câu mặc định
+    m2 = Message(
+        conversation_id=conv.id,
+        sender=MessageSender.CUSTOMER,
+        content="ມີສີຫຍັງແດ່?",
+        processed=False,
+        created_at=datetime.utcnow(),
+    )
+    db_session.add(m2)
+    await db_session.commit()
+    await db_session.refresh(m2)
+
+    non_quote_text = "ມີສີດຳ ແລະ ສີຂາວເຈົ້າ ລູກຄ້າມັກສີໃດເຈົ້າ?"
+    with (
+        patch(
+            "app.services.conversation_service.ai_engine.generate_reply",
+            new=AsyncMock(return_value={
+                "reply": non_quote_text,
+                "language": Language.LAO,
+                "is_escalate": False,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }),
+        ),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"ok": True})) as mock_send,
+        patch("app.services.conversation_service.staff_control.record_ai_sent", new=AsyncMock()) as mock_rec,
+    ):
+        await cs._reply_to_customer_message(db_session, conv, m2, m2.content, "")
+        assert mock_send.await_count == 1
+        assert mock_send.await_args_list[0].args == ("p_quote_footer_1", non_quote_text)
+        mock_rec.assert_awaited_once_with("p_quote_footer_1", sent_texts=[non_quote_text])
+
+    # TH3: Kiểm tra không nhân đôi nếu nội dung đã có sẵn footer hoặc đang escalate
+    assert cs._is_price_quote_reply(quote_text + "\n" + ConversationService.DEFAULT_PRICE_QUOTE_FOOTER) is False
+    assert cs._is_price_quote_reply("ລາຄາ 199,000 kip") is True
+
+
+@pytest.mark.asyncio
+async def test_ai_providers_empty_content_rotates_to_next_provider(tmp_path, monkeypatch):
+    from app.config import save_fallback_providers
+    from app.services.ai_engine import AIEngine, settings as ai_settings
+
+    prov_file = tmp_path / "ai_providers.json"
+    monkeypatch.setattr("app.config.AI_PROVIDERS_FILE", prov_file)
+    monkeypatch.setattr(ai_settings, "OPENAI_API_KEY", "sk-empty-1234567890")
+    monkeypatch.setattr(ai_settings, "OPENAI_API_KEYS", "")
+    monkeypatch.setattr(ai_settings, "OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setattr(ai_settings, "OPENAI_MODEL", "openai/gpt-oss-120b")
+
+    save_fallback_providers([
+        {
+            "id": "or_bak",
+            "name": "OpenRouter Backup",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "sk-or-backup-999999",
+            "model": "openrouter/auto",
+            "enabled": True,
+        }
+    ], path=prov_file)
+
+    engine = AIEngine()
+    called: list[str] = []
+
+    async def fake_chat_complete(
+        model_name, messages, max_tokens, temperature, json_mode=False, api_key="", base_url=None
+    ):
+        called.append(api_key)
+        if api_key == "sk-empty-1234567890":
+            return ""
+        return "ສະບາຍດີ ມີສົ່ງຟຣີເຈົ້າ"
+
+    monkeypatch.setattr(engine, "_chat_complete", fake_chat_complete)
+
+    reply, model = await engine._chat_with_fallback(
+        messages=[{"role": "user", "content": "ສະບາຍດີ"}],
+        max_tokens=180,
+        temperature=0.5,
+    )
+    assert reply == "ສະບາຍດີ ມີສົ່ງຟຣີເຈົ້າ"
+    assert model == "openrouter/auto"
+    assert called == ["sk-empty-1234567890", "sk-or-backup-999999"]

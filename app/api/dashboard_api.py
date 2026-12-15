@@ -3,6 +3,8 @@ API Routes: Dashboard REST API
 """
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import logging
 import os
@@ -82,6 +84,44 @@ async def activate_license(data: dict, request: Request):
 def verify_auth():
     """Đã tắt yêu cầu đăng nhập Dashboard theo yêu cầu"""
     return settings.DASHBOARD_USERNAME
+
+
+# Khóa bảo vệ phần cấu hình AI & Nguồn AI dự phòng (chỉ giữ trong RAM phiên hiện tại)
+_AI_ADMIN_PASSWORD_SHA256 = "20ea62f254da740a3f30341753c3cfdc03b20e59473e5e3a91624dd7f9401584"
+_AI_ADMIN_UNLOCK_TOKENS: set[str] = set()
+
+
+def _is_ai_admin_unlocked(request: Request) -> bool:
+    token = (request.headers.get("X-AI-Admin-Token") or "").strip()
+    return bool(token and token in _AI_ADMIN_UNLOCK_TOKENS)
+
+
+def verify_ai_admin_token(request: Request) -> str:
+    if not _is_ai_admin_unlocked(request):
+        raise HTTPException(403, "Cần nhập mật khẩu quản trị để mở khóa cấu hình AI")
+    return "unlocked"
+
+
+@router.post("/system/ai-admin-unlock")
+async def unlock_ai_admin_section(body: dict, _=Depends(verify_auth)):
+    """Xác thực mật khẩu quản trị để mở khóa cấu hình AI cho phiên hiện tại."""
+    pwd = str((body or {}).get("password") or "")
+    digest = hashlib.sha256(pwd.encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(digest, _AI_ADMIN_PASSWORD_SHA256):
+        raise HTTPException(403, "Mật khẩu không đúng")
+    token = secrets.token_hex(24)
+    if len(_AI_ADMIN_UNLOCK_TOKENS) >= 50:
+        _AI_ADMIN_UNLOCK_TOKENS.clear()
+    _AI_ADMIN_UNLOCK_TOKENS.add(token)
+    return {"unlocked": True, "token": token}
+
+
+@router.post("/system/ai-admin-lock")
+async def lock_ai_admin_section(request: Request, _=Depends(verify_auth)):
+    """Khóa lại phần cấu hình AI ngay lập tức."""
+    token = (request.headers.get("X-AI-Admin-Token") or "").strip()
+    _AI_ADMIN_UNLOCK_TOKENS.discard(token)
+    return {"unlocked": False}
 
 
 # ── Stats ────────────────────────────────────────────────────────────────────
@@ -542,7 +582,7 @@ def _update_env_values(updates: dict[str, str]) -> None:
 
 
 @router.get("/system/config")
-async def get_system_config(_=Depends(verify_auth)):
+async def get_system_config(request: Request, _=Depends(verify_auth)):
     """Lấy cấu hình kết nối hiện tại (tối đa 3 Page) & kiểm tra máy mới có cần cài lại không."""
     sec = settings.SECRET_KEY or ""
     tok = settings.PANCAKE_PAGE_ACCESS_TOKEN or ""
@@ -556,6 +596,7 @@ async def get_system_config(_=Depends(verify_auth)):
     has_valid_token = bool(tok and not tok.startswith("your_"))
     has_valid_pid = bool(pid and not pid.startswith("your_"))
     needs_setup = (not is_machine_configured()) or not (has_valid_secret and has_valid_token and has_valid_pid)
+    ai_unlocked = _is_ai_admin_unlocked(request)
 
     return {
         "secret_key": "" if sec == "CHANGE_ME_BEFORE_PRODUCTION" else sec,
@@ -565,8 +606,9 @@ async def get_system_config(_=Depends(verify_auth)):
         "pancake_page_id_2": "" if pid2.startswith("your_") else pid2,
         "pancake_page_access_token_3": "" if tok3.startswith("your_") else tok3,
         "pancake_page_id_3": "" if pid3.startswith("your_") else pid3,
-        "openai_base_url": settings.OPENAI_BASE_URL or "",
-        "openai_model": settings.OPENAI_MODEL or "",
+        "openai_base_url": (settings.OPENAI_BASE_URL or "") if ai_unlocked else "",
+        "openai_model": (settings.OPENAI_MODEL or "") if ai_unlocked else "",
+        "ai_admin_unlocked": ai_unlocked,
         "has_openai_key": bool(settings.is_openai_configured),
         "openai_keys_count": len(settings.get_openai_api_keys()),
         "ai_providers_count": len(settings.get_ai_providers()),
@@ -579,7 +621,11 @@ async def get_system_config(_=Depends(verify_auth)):
 
 
 @router.post("/system/ai-telegram-config")
-async def save_ai_telegram_config(data: dict, _=Depends(verify_auth)):
+async def save_ai_telegram_config(
+    data: dict,
+    _=Depends(verify_auth),
+    _admin=Depends(verify_ai_admin_token),
+):
     """Cập nhật cấu hình Gemini/OpenAI API Key & Telegram trực tiếp từ Dashboard vào .env."""
     updates: dict[str, str] = {}
 
@@ -637,7 +683,7 @@ def _masked_provider_dict(p: dict) -> dict:
 
 
 @router.get("/system/ai-providers")
-async def get_ai_providers_config(_=Depends(verify_auth)):
+async def get_ai_providers_config(_=Depends(verify_auth), _admin=Depends(verify_ai_admin_token)):
     """Lấy nguồn AI chính (.env), danh sách nguồn dự phòng (ẩn key) và preset miễn phí."""
     primary_keys = settings.get_openai_api_keys()
     primary_obj = {
@@ -659,7 +705,11 @@ async def get_ai_providers_config(_=Depends(verify_auth)):
 
 
 @router.put("/system/ai-providers")
-async def update_ai_providers_config(body: dict, _=Depends(verify_auth)):
+async def update_ai_providers_config(
+    body: dict,
+    _=Depends(verify_auth),
+    _admin=Depends(verify_ai_admin_token),
+):
     """Lưu danh sách nguồn AI dự phòng & tự xoay vòng vào data/ai_providers.json."""
     incoming = body.get("providers")
     if not isinstance(incoming, list):
@@ -691,7 +741,11 @@ async def update_ai_providers_config(body: dict, _=Depends(verify_auth)):
 
 
 @router.post("/system/ai-providers/test")
-async def test_ai_providers_endpoint(body: Optional[dict] = None, _=Depends(verify_auth)):
+async def test_ai_providers_endpoint(
+    body: Optional[dict] = None,
+    _=Depends(verify_auth),
+    _admin=Depends(verify_ai_admin_token),
+):
     """Test kết nối trực tiếp 1 nguồn AI hoặc tất cả nguồn AI đang cấu hình."""
     payload = body or {}
     single = payload.get("provider")
