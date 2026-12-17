@@ -4,10 +4,12 @@ Dùng khi không cấu hình webhook hoặc webhook không hoạt động
 """
 import asyncio
 from collections import OrderedDict
+import json
 import logging
 import re
 import time
 from datetime import datetime
+from typing import Optional
 from app.config import get_settings
 from app.database import AsyncSessionLocal
 from app.license import verify_license, _PUBLIC_KEY_B64
@@ -125,6 +127,85 @@ def _is_ad_or_system_card(
             ):
                 return True
     return False
+
+
+def _parse_iso_dt_naive(val: object) -> Optional[datetime]:
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is not None:
+            from datetime import timezone
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
+
+
+def _extract_activity_post_for_private_reply(
+    msg_data: dict, messages: list[dict]
+) -> Optional[str]:
+    """
+    Khi Pancake chưa kịp gắn `attachments` lên tin Botcake Private Reply nhưng trong `msg_data['activities']`
+    đã có nội dung bài viết (Reel/Post kèm ID khớp hoặc mới nhất trong 24h), trích xuất CONTENT bài viết đó.
+    """
+    activities = [
+        act for act in (msg_data.get("activities") or [])
+        if isinstance(act, dict) and isinstance(act.get("message"), str) and act["message"].strip()
+    ]
+    if not activities:
+        return None
+
+    notice_text = ""
+    ref_time_str = ""
+    for m in reversed(messages):
+        if not isinstance(m, dict):
+            continue
+        raw_txt = str(m.get("original_message") or m.get("message") or "")
+        low_txt = raw_txt.lower()
+        if (
+            "bạn đang phản hồi bình luận" in low_txt
+            or "you are replying to a user's comment" in low_txt
+            or "คุณกำลังตอบกลับความคิดเห็น" in low_txt
+        ):
+            notice_text = raw_txt
+            ref_time_str = str(m.get("inserted_at") or m.get("created_at") or "")
+            break
+        from_obj = m.get("from") if isinstance(m.get("from"), dict) else {}
+        if not ref_time_str and (
+            m.get("is_botcake")
+            or "botcake" in str(from_obj.get("admin_name") or "").lower()
+            or "botcake" in str(m.get("source") or "").lower()
+        ):
+            ref_time_str = str(m.get("inserted_at") or m.get("created_at") or "")
+
+    # Priority 1: Khớp đúng ID bài viết/Reel từ thông báo Private Reply (VD: facebook.com/reel/1433973065001019)
+    extracted_ids = set(
+        re.findall(r"(?:reel|videos|posts|story_fbid=)[/=]?(\d{8,})", notice_text)
+    )
+    if extracted_ids:
+        for act in activities:
+            act_att = act.get("attachments") if isinstance(act.get("attachments"), dict) else {}
+            target_obj = act_att.get("target") if isinstance(act_att.get("target"), dict) else {}
+            candidates = [str(act.get("id") or ""), str(target_obj.get("id") or ""), str(target_obj.get("url") or "")]
+            for x in (act_att.get("ids") or []):
+                candidates.append(str(x))
+            if any(pid in c for pid in extracted_ids for c in candidates if c):
+                return act["message"].strip()
+
+    # Priority 2: Fallback lấy activity mới nhất nếu cùng khung thời gian trong 24h với tin Private Reply
+    ref_dt = _parse_iso_dt_naive(ref_time_str)
+    sorted_acts = sorted(activities, key=lambda a: str(a.get("inserted_at") or ""), reverse=True)
+    for act in sorted_acts:
+        act_dt = _parse_iso_dt_naive(act.get("inserted_at"))
+        if ref_dt is not None and act_dt is not None:
+            if abs((ref_dt - act_dt).total_seconds()) > 86400:
+                continue
+        return act["message"].strip()
+    return None
 
 
 class PollingWorker:
@@ -450,6 +531,50 @@ class PollingWorker:
         if not messages:
             return
 
+        # Nếu tin Private Reply Botcake chưa kịp có `attachments` ở lần poll đầu tiên,
+        # đối chiếu thêm `msg_data["activities"]` để gắn nội dung bài viết vào tin Botcake/notice (không đụng tin nhân viên thật).
+        has_post_in_msgs = any(
+            isinstance(m, dict) and conversation_service._extract_post_content(m, "")
+            for m in messages
+        )
+        if not has_post_in_msgs:
+            act_post_content = _extract_activity_post_for_private_reply(msg_data, messages)
+            if act_post_content:
+                target_idx = None
+                notice_idx = None
+                for idx_m, m_item in enumerate(messages):
+                    if not isinstance(m_item, dict):
+                        continue
+                    from_obj = m_item.get("from") if isinstance(m_item.get("from"), dict) else {}
+                    meta_low = " ".join([
+                        str(m_item.get("source") or ""),
+                        str(m_item.get("app_name") or ""),
+                        str(from_obj.get("admin_name") or ""),
+                        str(from_obj.get("name") or ""),
+                    ]).lower()
+                    if m_item.get("is_botcake") or "botcake" in meta_low:
+                        target_idx = idx_m
+                    raw_m_txt = str(m_item.get("original_message") or m_item.get("message") or "").lower()
+                    if (
+                        "bạn đang phản hồi bình luận" in raw_m_txt
+                        or "you are replying to a user's comment" in raw_m_txt
+                        or "คุณกำลังตอบกลับความคิดเห็น" in raw_m_txt
+                    ):
+                        notice_idx = idx_m
+                attach_idx = target_idx if target_idx is not None else notice_idx
+                if attach_idx is not None:
+                    enriched_msg = dict(messages[attach_idx])
+                    existing_atts = list(enriched_msg.get("attachments") or [])
+                    existing_atts.append({
+                        "type": "post",
+                        "post_type": "activity",
+                        "comment": {"source": "activity"},
+                        "description": act_post_content,
+                    })
+                    enriched_msg["attachments"] = existing_atts
+                    messages = list(messages)
+                    messages[attach_idx] = enriched_msg
+
         # Chỉ chặn luồng BÌNH LUẬN CÔNG KHAI nếu conv_type không phải INBOX và tin nhắn có comment_id/type=COMMENT
         if conv_type != "INBOX":
             for m_item in messages:
@@ -545,13 +670,34 @@ class PollingWorker:
 
         # Bước A: Lưu trước các Card quảng cáo / tin chào Botcake (SYSTEM) vào DB để không khóa AI như nhân viên và có sẵn mã SP cho tin khách
         for idx, msg, msg_id, parsed, msg_content, att_text, is_ad_card in parsed_items:
-            if not msg_id or msg_id in _processed_message_ids:
-                continue
-            if msg_id in existing_msg_ids:
-                _mark_processed_id(msg_id)
+            if not msg_id:
                 continue
             if not msg_content and not att_text:
                 _mark_processed_id(msg_id)
+                continue
+            if msg_id in existing_msg_ids:
+                # Nếu lần poll trước Pancake trả `attachments: []` (chưa có mã SP) và lần poll này đã bổ sung `attachments`/`activities`,
+                # cập nhật lại `raw_payload` trong DB để kích hoạt Câu trả lời nhanh ngay!
+                if is_ad_card and not sync_only and conversation_service._extract_post_content(msg, ""):
+                    existing_row = (
+                        await db.execute(
+                            select(Message)
+                            .where(
+                                Message.conversation_id == conv.id,
+                                Message.pancake_message_id == msg_id,
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if existing_row is not None and not conversation_service._extract_post_content(
+                        existing_row.raw_payload, existing_row.content or ""
+                    ):
+                        existing_row.raw_payload = json.dumps(msg, ensure_ascii=False)
+                        await db.commit()
+                        had_new_messages = True
+                _mark_processed_id(msg_id)
+                continue
+            if msg_id in _processed_message_ids:
                 continue
             if is_ad_card:
                 saved_text = msg_content or f"[Quảng cáo/Đính kèm]: {att_text[:800]}"

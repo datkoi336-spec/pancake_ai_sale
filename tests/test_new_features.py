@@ -2887,3 +2887,161 @@ def test_dashboard_updater_never_self_kills_and_uses_ipv4_httpx(tmp_path, monkey
     out_zip = tmp_path / "pkg.zip"
     updater.download_file("https://example.com/pkg.zip", out_zip, timeout=5.0)
     assert out_zip.read_bytes() == b"PK\x03\x04TESTZIP"
+
+
+@pytest.mark.asyncio
+async def test_botcake_private_reply_empty_attachments_uses_activities_dmt34_and_backfill(db_session):
+    import json
+    from app.models.product import Product
+    from app.models.staff import StaffControl
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+    from app.services.staff_control import _ai_last_sent
+    from sqlalchemy import select
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+    _ai_last_sent.clear()
+
+    db_session.add_all([
+        Product(
+            code="DMT34",
+            name="Kéo cắt cành DMT34",
+            price=129000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "DMT34 ✂️ ກรรໄກຕັດກິ່ງໄມ້ ລາຄາ 129,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/dmt34.jpg"]}
+            ]),
+        ),
+        Product(
+            code="V40",
+            name="Máy buộc thép V40",
+            price=299000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "V40 🔧 ເຄື່ອງມືມັດເຫຼັກກ້າ ລາຄາ 299,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/v40.jpg"]}
+            ]),
+        ),
+    ])
+    await db_session.commit()
+
+    worker = PollingWorker()
+
+    # Case 1: Đúng ca Cha Lor (06:00) — messages ban đầu có attachments=[], nhưng activities đã có bài reel/1433973065001019 chứa DMT34/
+    fake_cha_lor = {
+        "messages": [
+            {
+                "id": "m_chalo_notice",
+                "message": "<div>Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình. (<a href='https://facebook.com/reel/1433973065001019/?comment_id=2013643040021928'>Link Facebook</a>)</div>",
+                "original_message": "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình. Xem bình luận.(https://facebook.com/reel/1433973065001019/?comment_id=2013643040021928)",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "inserted_at": "2026-12-17T23:00:34.000000",
+                "attachments": [],
+            },
+            {
+                "id": "m_chalo_botcake",
+                "message": "<div>ສະບາຍດີ Cha Lor</div>",
+                "original_message": "ສະບາຍດີ Cha Lor",
+                "from": {"admin_id": "p1", "admin_name": "Botcake", "id": "p1", "name": "Royal Home"},
+                "inserted_at": "2026-12-17T23:00:35.000000",
+                "attachments": [],
+            },
+        ],
+        "activities": [
+            {
+                "id": "act_old_v40",
+                "inserted_at": "2026-12-16T10:00:00.000000",
+                "message": "V40 🔧 bài cũ không khớp ID",
+                "attachments": {"ids": ["99999999999"], "target": {"id": "99999999999", "url": "https://www.facebook.com/reel/99999999999/"}},
+            },
+            {
+                "id": "act_dmt34",
+                "inserted_at": "2026-12-17T23:00:10.000000",
+                "message": "DMT34/🌿 ຕັດກິ່ງໄມ້ງ່າຍໆ ດ້ວຍມືດຽວ!",
+                "attachments": {"ids": ["1433973065001019"], "target": {"id": "1433973065001019", "url": "https://www.facebook.com/reel/1433973065001019/"}},
+            },
+        ],
+    }
+
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_cha_lor)),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send1,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_cha_lor", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-17T23:00:35", "customers": [{"id": "u_cha", "name": "Cha Lor"}]},
+            sync_only=False,
+        )
+        assert mock_send1.await_count == 1
+        assert "DMT34" in mock_send1.await_args.args[1]
+        assert "V40" not in mock_send1.await_args.args[1]
+        assert mock_send1.await_args.kwargs.get("content_urls") == ["https://example.com/dmt34.jpg"]
+
+    sc1 = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_cha_lor"))).scalar_one_or_none()
+    assert sc1 is None or not sc1.staff_active
+
+    # Case 2: Poll 1 có attachments=[] và activities=[]; Poll 2 Pancake mới bổ sung attachments V40 lên chính msg_id cũ -> tự backfill & gửi V40!
+    _ai_last_sent.clear()
+    poll1_empty = {
+        "messages": [
+            {
+                "id": "m_tid_notice",
+                "message": "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình.",
+                "original_message": "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình.",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "inserted_at": "2026-12-17T23:15:00.000000",
+                "attachments": [],
+            },
+            {
+                "id": "m_tid_botcake",
+                "message": "<div>ສະບາຍດີ ตีด พมมะนี</div>",
+                "original_message": "ສະບາຍດີ ตีด พมมะนี",
+                "from": {"admin_id": "p1", "admin_name": "Botcake", "id": "p1", "name": "Royal Home"},
+                "inserted_at": "2026-12-17T23:15:01.000000",
+                "attachments": [],
+            },
+        ],
+        "activities": [],
+    }
+    poll2_enriched = {
+        "messages": [
+            poll1_empty["messages"][0],
+            {
+                "id": "m_tid_botcake",
+                "message": "<div>ສະບາຍດີ ตีด พมมะนี</div>",
+                "original_message": "ສະບາຍດີ ตีด พมมะนี",
+                "from": {"admin_id": "p1", "admin_name": "Botcake", "id": "p1", "name": "Royal Home"},
+                "inserted_at": "2026-12-17T23:15:01.000000",
+                "attachments": [
+                    {
+                        "comment": {"content": "ອັນເທົ່າໃດ", "from": "ตีด พมมะนี"},
+                        "name": "V40 🔧 ເຄື່ອງມືມັດເຫຼັກກ້າອັດຕະໂນມັດ – ຕົວຊ່ວຍມືອາຊີບ",
+                        "post_type": "video",
+                        "type": "link",
+                    }
+                ],
+            },
+        ],
+        "activities": [],
+    }
+
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=poll1_empty)),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send2,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_tid_backfill", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-17T23:15:01", "customers": [{"id": "u_tid", "name": "ตีด พมมะนี"}]},
+            sync_only=False,
+        )
+        assert mock_send2.await_count == 0
+
+        # Poll 2 Pancake trả thêm attachments trên chính m_tid_botcake
+        with patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=poll2_enriched)):
+            await worker._process_conversation(
+                db_session,
+                {"id": "p1_tid_backfill", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-17T23:15:05", "customers": [{"id": "u_tid", "name": "ตีด พมมะนี"}]},
+                sync_only=False,
+            )
+            assert mock_send2.await_count == 1
+            assert "V40" in mock_send2.await_args.args[1]
+            assert mock_send2.await_args.kwargs.get("content_urls") == ["https://example.com/v40.jpg"]

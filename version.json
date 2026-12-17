@@ -1,9 +1,9 @@
 {
-  "version": "1.1.14",
-  "released_at": "2026-12-17T17:21:00.780646+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.14/pancake_ai_sale-v1.1.14.zip",
-  "sha256": "00b40b28312bcd0c6fe497bbc4fcb3f99fb661efb8557f097f9813f621602c91",
-  "signature": "pzlnFdo6_Pi0nAWbf4SxUO-fduGnB7FT53Kgq4D0IGI6bSbB8XouB30fSql6hSyoSMYUIPMcCv5qhjTRRa2LCw",
-  "changelog": "Fix Dashboard Update button self-kill in stop_app.bat and switch updater HTTP downloads to fast IPv4 httpx with certifi SSL",
+  "version": "1.1.15",
+  "released_at": "2026-12-17T23:43:55.361334+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.15/pancake_ai_sale-v1.1.15.zip",
+  "sha256": "b691383a209a383bc2dd49a63f3314798d4dd1e6db4fa62bfd6b3d25d5deb429",
+  "signature": "s2JmzIGV1GMxdqAe0WNF6Fuzzf79z5o-1gFMvlfIYVVFB8o8gBQRKPRTh8Mga0wJ0Nc-fDoen8PlLf13fbc1Aw",
+  "changelog": "Resolve Botcake Private Reply post code immediately from Pancake activities when message attachments are still empty + backfill delayed attachments",
   "min_updater_version": "1.0.0"
 }
