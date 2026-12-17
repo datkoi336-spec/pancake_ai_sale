@@ -2712,3 +2712,135 @@ async def test_returning_customer_thai_ad_notice_dmt21_sends_quick_reply_immedia
 
     sc = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_phaya_dmt21"))).scalar_one_or_none()
     assert sc is None or not sc.staff_active
+
+
+@pytest.mark.asyncio
+async def test_real_pancake_botcake_private_reply_v150_and_same_msg_staff_dot(db_session):
+    import json
+    from app.models.product import Product
+    from app.models.staff import StaffControl
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+    from app.services.staff_control import _ai_last_sent
+    from sqlalchemy import select
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+    _ai_last_sent.clear()
+
+    db_session.add(Product(
+        code="V150",
+        name="Gối công thái học V150",
+        price=199000,
+        is_active=True,
+        auto_reply_template=json.dumps([
+            {"text": "V150 ໝອນຮອງຄໍເພື່ອສຸຂະພາບ ລາຄາ 199,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/v150.jpg"]}
+        ]),
+    ))
+    await db_session.commit()
+
+    v150_attachments = [
+        {
+            "comment": {
+                "content": "ລາຄາ",
+                "conv_id": "p1_chanthavi_v150",
+                "from": "Chanthavi Vongvilai",
+                "msg_id": "122121_999",
+            },
+            "name": "V150/ 🧘‍♀️ ໝອນຮອງຄໍເພື່ອສຸຂະພາບ – ນອນສະບາຍ ຜ່ອນຄາຍທຸກອິລິຍະບົດ",
+            "post_attachments": [
+                {
+                    "description": None,
+                    "title": None,
+                    "type": "video_direct_response",
+                    "url": "https://content.pancake.vn/v150.jpg",
+                }
+            ],
+            "post_type": "video",
+            "type": "link",
+            "url": "https://facebook.com/p1_123",
+        }
+    ]
+
+    # Case 1: Đúng cấu trúc JSON thật của Pancake khi Botcake tự trả lời bình luận V150 (có admin_name=Botcake & nội dung bài nằm ở att["name"])
+    fake_botcake_msgs = {
+        "messages": [
+            {
+                "id": "m_real_v150_notice",
+                "message": "<div>Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình. (<a href='https://facebook.com/reel/123' target='_blank'>Link Facebook</a>)</div>",
+                "original_message": "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình. (Link Facebook)",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "attachments": [],
+            },
+            {
+                "id": "m_real_v150_greet",
+                "message": "<div>ສະບາຍດີ Chanthavi Vongvilai</div>",
+                "original_message": "ສະບາຍດີ Chanthavi Vongvilai",
+                "from": {
+                    "admin_id": "p1",
+                    "admin_name": "Botcake",
+                    "app_id": 556376998159104,
+                    "id": "p1",
+                    "name": "Royal Home",
+                },
+                "attachments": v150_attachments,
+            },
+        ]
+    }
+
+    worker = PollingWorker()
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_botcake_msgs)),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send,
+        patch("app.services.conversation_service.ai_engine.generate_reply", new=AsyncMock()) as mock_ai,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_chanthavi_v150", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-17T19:04:00", "customers": [{"id": "u_chanthavi", "name": "Chanthavi Vongvilai"}]},
+            sync_only=False,
+        )
+        assert mock_send.await_count == 1
+        assert "V150" in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/v150.jpg"]
+        mock_ai.assert_not_awaited()
+
+    sc1 = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_chanthavi_v150"))).scalar_one_or_none()
+    assert sc1 is None or not sc1.staff_active
+
+    # Case 2: Nhân viên thật (admin_name=FV367_DatMT_MKT_HV) mở Private Reply bằng dấu "." gắn chung lên đúng message có card V150 -> bot PHẢI im lặng (0 tin)
+    _ai_last_sent.clear()
+    fake_staff_dot_msgs = {
+        "messages": [
+            {
+                "id": "m_real_dot_notice",
+                "message": "คุณกำลังตอบกลับความคิดเห็นของผู้ใช้ต่อโพสต์บนเพจของคุณ (Link Facebook)",
+                "original_message": "คุณกำลังตอบกลับความคิดเห็นของผู้ใช้ต่อโพสต์บนเพจของคุณ (Link Facebook)",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "attachments": [],
+            },
+            {
+                "id": "m_real_dot_card",
+                "message": ".",
+                "original_message": ".",
+                "from": {
+                    "admin_name": "FV367_DatMT_MKT_HV",
+                    "id": "p1",
+                    "name": "Royal Home",
+                    "uid": "77219850-255a-49c0-80d4-fee644778294",
+                },
+                "attachments": v150_attachments,
+            },
+        ]
+    }
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_staff_dot_msgs)),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send_dot,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_staff_dot_v150", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-17T20:36:00", "customers": [{"id": "u_dot_real", "name": "ໃບສີ"}]},
+            sync_only=False,
+        )
+        assert mock_send_dot.await_count == 0
+
+    sc2 = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_staff_dot_v150"))).scalar_one_or_none()
+    assert sc2 is not None and sc2.staff_active is True

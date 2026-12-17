@@ -479,6 +479,12 @@ class ConversationService:
                     val = att.get(key)
                     if val and isinstance(val, str) and val.strip():
                         parts.append(val.strip())
+                att_type_low = str(att.get("type") or "").lower()
+                if att.get("comment") or att.get("post_type") or (att_type_low == "link" and att.get("post_attachments")):
+                    att_name = att.get("name")
+                    if att_name and isinstance(att_name, str) and att_name.strip():
+                        if not re.match(r"^[\w\-]+\.(jpg|jpeg|png|webp|gif|mp4|mp3|ogg|m4a)$", att_name.strip(), re.IGNORECASE):
+                            parts.append(att_name.strip())
         if parts:
             return "\n".join(parts)
 
@@ -578,6 +584,7 @@ class ConversationService:
                     or '"type":"post"' in raw_low
                     or '"post"' in raw_low
                     or '"comment"' in raw_low
+                    or '"post_type"' in raw_low
                 ))
             )
             if not is_ad_msg:
@@ -665,6 +672,7 @@ class ConversationService:
                     or '"type":"post"' in raw_low
                     or '"post"' in raw_low
                     or '"comment"' in raw_low
+                    or '"post_type"' in raw_low
                 ))
             )
             if is_ad_msg:
@@ -673,6 +681,13 @@ class ConversationService:
                     matched = await product_service.find_product_in_text(db, "", post_content)
                     if matched and matched.code:
                         seen_target_card = (matched.code.strip().upper() == target_code)
+                if (
+                    check_staff_intervention
+                    and seen_target_card
+                    and sender == MessageSender.STAFF
+                    and not self._is_automated_page_greeting(content or "", raw_p)
+                ):
+                    return True
                 continue
 
             if sender == MessageSender.AI:
@@ -742,8 +757,8 @@ class ConversationService:
                     or '"botcake"' in raw_low
                 ):
                     has_private_reply_marker = True
-                # Nếu có nhân viên thật nhắn sau card bài viết (không phải tin chào Botcake/Page) thì không chen vào
-                if m_id > anchor_msg_id and sender == MessageSender.STAFF:
+                # Nếu có nhân viên thật nhắn sau hoặc ngay trên card bài viết (không phải tin chào Botcake/Page) thì không chen vào
+                if m_id >= anchor_msg_id and sender == MessageSender.STAFF:
                     if not self._is_automated_page_greeting(content or "", raw_p):
                         return False
             if not has_private_reply_marker:
@@ -1479,9 +1494,15 @@ class ConversationService:
         )
         rows = (await db.execute(hist_stmt)).all()
         for h_content, h_raw in rows:
+            h_raw_low = (h_raw or "").lower()
             is_ad_msg = (
                 (h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"))
-                or (h_raw and ("ad_id" in h_raw or "post_attachments" in h_raw))
+                or (h_raw and (
+                    "ad_id" in h_raw_low
+                    or "post_attachments" in h_raw_low
+                    or '"comment"' in h_raw_low
+                    or '"post_type"' in h_raw_low
+                ))
             )
             if not is_ad_msg:
                 continue

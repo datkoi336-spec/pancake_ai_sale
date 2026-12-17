@@ -496,6 +496,13 @@ class PancakeInboxService:
                 comment = att.get("comment") or {}
                 if isinstance(comment, dict) and comment.get("content"):
                     att_parts.append(str(comment["content"]))
+                att_type_low = str(att.get("type") or "").lower()
+                if att.get("comment") or att.get("post_type") or (att_type_low == "link" and att.get("post_attachments")):
+                    att_name = att.get("name")
+                    if att_name and isinstance(att_name, str) and att_name.strip():
+                        import re as _re
+                        if not _re.match(r"^[\w\-]+\.(jpg|jpeg|png|webp|gif|mp4|mp3|ogg|m4a)$", att_name.strip(), _re.IGNORECASE):
+                            att_parts.append(att_name.strip())
                 # Đảm bảo tin nhắn chỉ có ảnh hoặc chỉ có ghi âm (không có text) không bị bỏ qua
                 att_type = str(att.get("type") or "").lower()
                 att_mime = str(att.get("mime_type") or "").lower()

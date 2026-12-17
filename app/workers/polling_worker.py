@@ -95,6 +95,7 @@ def _is_ad_or_system_card(
                     str(raw_msg.get("app_name") or ""),
                     str(raw_msg.get("sender_type") or ""),
                     str(from_obj.get("name") or ""),
+                    str(from_obj.get("admin_name") or ""),
                 ]).lower()
                 if raw_msg.get("is_botcake") or "botcake" in meta_str:
                     return True

@@ -1,9 +1,9 @@
 {
-  "version": "1.1.12",
-  "released_at": "2026-12-17T15:43:45.518910+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.12/pancake_ai_sale-v1.1.12.zip",
-  "sha256": "91aef6f512108eb8f5ab82d9b416e15d2b58249f45ca104a612b910ef42a339f",
-  "signature": "tBp0Rr3OTQECvtwP1B_XqK22nXDSAtBut-UB7cmM552ve0y9-_393aP3_0s4hClRgNrZD2WH4sE3e7OpZ-6pCA",
-  "changelog": "Returning customer & Botcake Private Reply quick-reply support, same-post duplicate guard, staff dot preservation & Thai ad-reply notice fix",
+  "version": "1.1.13",
+  "released_at": "2026-12-17T16:34:55.628575+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.13/pancake_ai_sale-v1.1.13.zip",
+  "sha256": "c6ecc44cffb4784194acd6c8558f71cf67978b180c026a65eea8c03c1cfb63f2",
+  "signature": "8GHpa4NEVNqSLPeL-hR6nRllbOPisTPUk1n3mf2NMXKjhHHyn9my4ieVIfYhxAJPxpyzYnVtp_mbwIZbqweZDg",
+  "changelog": "Fix real Pancake Botcake Private Reply post-content extraction (att.name + admin_name Botcake) and same-message staff dot detection",
   "min_updater_version": "1.0.0"
 }
