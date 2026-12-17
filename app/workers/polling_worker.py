@@ -5,6 +5,7 @@ Dùng khi không cấu hình webhook hoặc webhook không hoạt động
 import asyncio
 from collections import OrderedDict
 import logging
+import re
 import time
 from datetime import datetime
 from app.config import get_settings
@@ -40,14 +41,25 @@ def _set_bounded(store: OrderedDict, key: str, value, max_size: int = _MAX_CONV_
         store.popitem(last=False)
 
 
-def _is_ad_or_system_card(parsed: dict, raw_msg: dict) -> bool:
-    """Nhận diện Card quảng cáo (Ad ID / post_attachments) hoặc thông báo hệ thống trả lời quảng cáo để không coi nhầm là tin nhân viên."""
+def _is_ad_or_system_card(
+    parsed: dict,
+    raw_msg: dict,
+    has_ad_or_private_reply_context: bool = False,
+) -> bool:
+    """Nhận diện Card quảng cáo (Ad ID / post_attachments) hoặc thông báo/tin chào Botcake/Page để không coi nhầm là nhân viên."""
+    if parsed.get("sender_type") == "customer":
+        return False
+
     msg_content = (parsed.get("message") or "").strip()
     low_c = msg_content.lower()
     if (
         "đã trả lời một quảng cáo" in low_c
         or "replied to an ad" in low_c
         or "ຕອບກັບໂຄສະນາ" in low_c
+        or "ตอบกลับโฆษณา" in low_c
+        or "bạn đang phản hồi bình luận của người dùng" in low_c
+        or "you are replying to a user's comment" in low_c
+        or "คุณกำลังตอบกลับความคิดเห็น" in low_c
     ):
         return True
     att_text = (parsed.get("attachment_text") or "").strip()
@@ -62,8 +74,53 @@ def _is_ad_or_system_card(parsed: dict, raw_msg: dict) -> bool:
                 att_type in ("post", "ad", "referral", "template", "replied_ad")
                 or bool(att.get("ad_id"))
                 or bool(att.get("post_attachments"))
+                or bool(att.get("post"))
+                or bool(att.get("comment"))
                 or bool(att.get("description"))
                 or bool(att.get("caption"))
+            ):
+                return True
+
+    # Lời chào tự động của Page / Botcake (không chứa báo giá sản phẩm)
+    if msg_content and len(msg_content) < 120:
+        has_price_or_tag = bool(
+            re.search(r"\d+[.,]000|ກີບ|\bkip\b", msg_content, re.IGNORECASE)
+            or "HV0" in msg_content.upper()
+        )
+        if not has_price_or_tag:
+            if isinstance(raw_msg, dict):
+                from_obj = raw_msg.get("from") if isinstance(raw_msg.get("from"), dict) else {}
+                meta_str = " ".join([
+                    str(raw_msg.get("source") or ""),
+                    str(raw_msg.get("app_name") or ""),
+                    str(raw_msg.get("sender_type") or ""),
+                    str(from_obj.get("name") or ""),
+                ]).lower()
+                if raw_msg.get("is_botcake") or "botcake" in meta_str:
+                    return True
+            if any(
+                kw in low_c
+                for kw in (
+                    "dmt53",
+                    "ສະແດງຄວາມຍິນດີ",
+                    "ລູກຄ້າໂຊກດີ",
+                    "ຊ່ວຍຫຍັງທ່ານໄດ້ແດ່",
+                    "ຊ່ວຍຫຍັງໄດ້ແດ່",
+                    "giúp gì cho bạn",
+                    "có thể giúp gì",
+                    "ช่วยอะไรคุณได้บ้าง",
+                    "มีอะไรให้ช่วย",
+                )
+            ):
+                return True
+            if (
+                has_ad_or_private_reply_context
+                and len(msg_content) <= 80
+                and "?" not in msg_content
+                and any(
+                    low_c.startswith(p)
+                    for p in ("ສະບາຍດີ", "chào ", "xin chào", "hello")
+                )
             ):
                 return True
     return False
@@ -332,8 +389,7 @@ class PollingWorker:
         is_comment_conv = (
             "COMMENT" in conv_type
             or (conv_type and conv_type != "INBOX")
-            or bool(conv_data.get("comment_id"))
-            or (bool(conv_data.get("post_id")) and conv_type != "INBOX")
+            or (conv_type != "INBOX" and (bool(conv_data.get("comment_id")) or bool(conv_data.get("post_id"))))
         )
         from app.models.conversation import Conversation, ConversationStatus, MessageSender
         from sqlalchemy import select
@@ -416,6 +472,47 @@ class PollingWorker:
             ).scalars().all()
         )
 
+        # Kiểm tra trước batch hiện tại có Card quảng cáo hoặc ngữ cảnh Private Reply bình luận không
+        has_ad_or_pr_context = False
+        for m_item in messages:
+            if not isinstance(m_item, dict):
+                continue
+            raw_m_txt = str(
+                m_item.get("original_message")
+                or m_item.get("message")
+                or m_item.get("text")
+                or m_item.get("content")
+                or ""
+            ).lower()
+            if (
+                "bạn đang phản hồi bình luận của người dùng" in raw_m_txt
+                or "you are replying to a user's comment" in raw_m_txt
+                or "คุณกำลังตอบกลับความคิดเห็น" in raw_m_txt
+                or "đã trả lời một quảng cáo" in raw_m_txt
+                or "replied to an ad" in raw_m_txt
+                or "ຕອບກັບໂຄສະນາ" in raw_m_txt
+                or "ตอบกลับโฆษณา" in raw_m_txt
+                or bool(m_item.get("ad_id"))
+                or bool(m_item.get("post_attachments"))
+            ):
+                has_ad_or_pr_context = True
+                break
+            for att in (m_item.get("attachments") or []):
+                if not isinstance(att, dict):
+                    continue
+                att_type = str(att.get("type") or "").strip().lower()
+                if (
+                    att_type in ("post", "ad", "referral", "replied_ad")
+                    or bool(att.get("ad_id"))
+                    or bool(att.get("post_attachments"))
+                    or bool(att.get("post"))
+                    or bool(att.get("comment"))
+                ):
+                    has_ad_or_pr_context = True
+                    break
+            if has_ad_or_pr_context:
+                break
+
         # Parse trước toàn bộ messages để xác định đúng tin nhắn thật cuối cùng (bỏ qua Ad Card / thông báo quảng cáo)
         parsed_items = []
         for idx, msg in enumerate(messages):
@@ -427,7 +524,9 @@ class PollingWorker:
             })
             msg_content = parsed.get("message") or ""
             att_text = parsed.get("attachment_text") or ""
-            is_ad_card = _is_ad_or_system_card(parsed, msg)
+            is_ad_card = _is_ad_or_system_card(
+                parsed, msg, has_ad_or_private_reply_context=has_ad_or_pr_context
+            )
             parsed_items.append((idx, msg, msg_id, parsed, msg_content, att_text, is_ad_card))
 
         effective_last_index = len(messages) - 1
@@ -441,7 +540,9 @@ class PollingWorker:
             last_msg_is_from_page = parsed.get("sender_type") != "customer"
             break
 
-        # Bước A: Lưu trước các Card quảng cáo (SYSTEM) vào DB để không khóa AI như nhân viên và có sẵn mã SP cho tin khách
+        had_new_messages = False
+
+        # Bước A: Lưu trước các Card quảng cáo / tin chào Botcake (SYSTEM) vào DB để không khóa AI như nhân viên và có sẵn mã SP cho tin khách
         for idx, msg, msg_id, parsed, msg_content, att_text, is_ad_card in parsed_items:
             if not msg_id or msg_id in _processed_message_ids:
                 continue
@@ -462,6 +563,7 @@ class PollingWorker:
                 await db.commit()
                 existing_msg_ids.add(msg_id)
                 _mark_processed_id(msg_id)
+                had_new_messages = True
 
         # Bước B: Xử lý các tin nhắn thật còn lại (dùng effective_last_index để Ad Card nằm cuối không che mất tin khách)
         for idx, msg, msg_id, parsed, msg_content, att_text, is_ad_card in parsed_items:
@@ -475,6 +577,7 @@ class PollingWorker:
                 continue
 
             saved_text = msg_content or f"[Quảng cáo/Đính kèm]: {att_text[:800]}"
+            had_new_messages = True
 
             is_historical_only = (
                 sync_only
@@ -509,9 +612,9 @@ class PollingWorker:
 
             _mark_processed_id(msg_id)
 
-        # Nếu là hội thoại INBOX được mở từ Private Reply bình luận (VD: "Bạn đang phản hồi bình luận..." + bài viết DMT43 + "ສະບາຍດີ ..."),
-        # khách chưa nhắn lại nhưng đã comment hỏi bài viết → tự động gửi ngay Câu trả lời nhanh + ảnh sản phẩm đúng mã bài viết!
-        if not sync_only and conv.ai_enabled and conv.last_ai_message_at is None:
+        # Nếu là hội thoại INBOX được mở từ Private Reply bình luận (VD: "Bạn đang phản hồi bình luận..." + bài viết D161/DMT43 + "Botcake: ສະບາຍດີ ..."),
+        # kể cả khách mới lẫn khách cũ, tự động gửi ngay Câu trả lời nhanh + ảnh sản phẩm đúng mã bài viết mới nhất!
+        if not sync_only and conv.ai_enabled and had_new_messages:
             await conversation_service.maybe_send_private_reply_quick_reply(db, conv)
 
 

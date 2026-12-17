@@ -2126,3 +2126,589 @@ async def test_ai_providers_empty_content_rotates_to_next_provider(tmp_path, mon
     assert reply == "ສະບາຍດີ ມີສົ່ງຟຣີເຈົ້າ"
     assert model == "openrouter/auto"
     assert called == ["sk-empty-1234567890", "sk-or-backup-999999"]
+
+
+@pytest.mark.asyncio
+async def test_returning_customer_new_ad_v40_sends_quick_reply_ignoring_old_hv03357(db_session):
+    import json
+    from datetime import datetime, timedelta
+    from app.models.product import Product
+    from app.models.staff import StaffControl
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+    from sqlalchemy import select
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+
+    db_session.add_all([
+        Product(
+            code="HV03357",
+            name="Khoan HV03357",
+            price=299000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "HV03357 ລາຄາ 299,000 ກີບ", "photos": ["https://example.com/hv03357.jpg"]}
+            ]),
+        ),
+        Product(
+            code="DMT53",
+            name="SP DMT53",
+            price=199000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "DMT53 sai ma", "photos": ["https://example.com/dmt53.jpg"]}
+            ]),
+        ),
+        Product(
+            code="V40",
+            name="Dụng cụ buộc thép V40",
+            price=149000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "V40 ເຄື່ອງມືມັດເຫຼັກກ້າອັດຕະໂນມັດ ລາຄາ 149,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/v40.jpg"]}
+            ]),
+        ),
+    ])
+    old_time = datetime.utcnow() - timedelta(days=2)
+    conv = Conversation(
+        pancake_conversation_id="p1_phet_v40",
+        page_id="p1",
+        customer_name="ເພັດ ພິມມະສອນ",
+        detected_language=Language.LAO,
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+        order_notified=True,
+        customer_phone="02055558888",
+        customer_address="Ban Phonsavanh, Vientiane",
+        first_customer_message_at=old_time,
+        last_customer_message_at=old_time,
+        last_ai_message_at=old_time,
+    )
+    db_session.add(conv)
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    # Lịch sử cũ ngày 27/11 (HV03357 + SĐT cũ)
+    db_session.add_all([
+        Message(
+            conversation_id=conv.id,
+            pancake_message_id="m_old_hv_card",
+            sender=MessageSender.SYSTEM,
+            content="[Quảng cáo/Đính kèm]: HV03357 máy khoan",
+            raw_payload=json.dumps({"ad_id": "111", "attachments": [{"ad_id": "111", "description": "HV03357 máy khoan"}]}),
+            processed=True,
+            created_at=old_time,
+        ),
+        Message(
+            conversation_id=conv.id,
+            pancake_message_id="m_old_cust",
+            sender=MessageSender.CUSTOMER,
+            content="02055558888 Ban Phonsavanh Vientiane",
+            processed=True,
+            created_at=old_time,
+        ),
+        Message(
+            conversation_id=conv.id,
+            pancake_message_id="m_old_ai_hv",
+            sender=MessageSender.AI,
+            content="HV03357 ລາຄາ 299,000 ກີບ 02099991111",
+            processed=True,
+            created_at=old_time,
+        ),
+    ])
+    await db_session.commit()
+
+    # Ngày 29/11: khách cũ bấm quảng cáo 22/11-V40 + thông báo trả lời QC + tin chào Page DMT53 + khách hỏi giá
+    fake_msgs_v40 = {
+        "messages": [
+            {
+                "id": "m_v40_ad",
+                "message": "",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "attachments": [
+                    {
+                        "ad_id": "120252099808380267",
+                        "title": "22/11-V40",
+                        "description": "V40 🔧 ເຄື່ອງມືມັດເຫຼັກກ້າອັດຕະໂນມັດ – ຕົວຊ່ວຍມືອາຊີບ",
+                    }
+                ],
+            },
+            {
+                "id": "m_v40_replied_notice",
+                "message": "ເພັດ ພິມມະສອນ đã trả lời một quảng cáo.",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+            {
+                "id": "m_v40_page_greet",
+                "message": "ສະບາຍດີ ເພັດ! ເຮົາສາມາດຊ່ວຍຫຍັງທ່ານໄດ້ແດ່? DMT53",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+            {
+                "id": "m_v40_cust_q",
+                "message": "ລາຄາໂປຣທໍ່ໃດ",
+                "from": {"id": "u_phet", "name": "ເພັດ ພິມມະສອນ"},
+            },
+        ]
+    }
+
+    worker = PollingWorker()
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_msgs_v40)),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_phet_v40", "type": "INBOX", "page_id": "p1", "updated_at": "2026-11-29T20:25:00", "customers": [{"id": "u_phet", "name": "ເພັດ ພິມມະສອນ"}]},
+            sync_only=False,
+        )
+        assert mock_send.await_count == 1
+        assert "V40" in mock_send.await_args.args[1]
+        assert "DMT53" not in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/v40.jpg"]
+
+    sc = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_phet_v40"))).scalar_one_or_none()
+    assert sc is None or not sc.staff_active
+
+    # Tin nhắn hỏi tiếp sau đó sau khi đã nhận mẫu V40: KHÔNG gửi lại mẫu V40 mà chuyển AI trả lời đúng SP V40
+    from app.services.staff_control import _ai_last_sent
+    _ai_last_sent.clear()
+
+    fake_msgs_v40_followup = {
+        "messages": fake_msgs_v40["messages"] + [
+            {
+                "id": "m_v40_cust_q2",
+                "message": "ມີປະກັນບໍ່?",
+                "from": {"id": "u_phet", "name": "ເພັດ ພິມມະສອນ"},
+            },
+        ]
+    }
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_msgs_v40_followup)),
+        patch(
+            "app.services.conversation_service.ai_engine.generate_reply",
+            new=AsyncMock(return_value={
+                "reply": "ມີປະກັນປ່ຽນໃໝ່ໃຫ້ເຈົ້າ!",
+                "language": Language.LAO,
+                "is_escalate": False,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }),
+        ) as mock_ai,
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send2,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_phet_v40", "type": "INBOX", "page_id": "p1", "updated_at": "2026-11-29T20:26:00", "customers": [{"id": "u_phet", "name": "ເພັດ ພິມມະສອນ"}]},
+            sync_only=False,
+        )
+        mock_ai.assert_awaited_once()
+        assert mock_ai.await_args.kwargs["matched_product"].code == "V40"
+        mock_send2.assert_awaited_once_with("p1_phet_v40", "ມີປະກັນປ່ຽນໃໝ່ໃຫ້ເຈົ້າ!")
+
+
+@pytest.mark.asyncio
+async def test_botcake_private_reply_d161_sends_quick_reply_for_new_and_returning_customer(db_session):
+    import json
+    from datetime import datetime, timedelta
+    from app.models.product import Product
+    from app.models.staff import StaffControl
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+    from sqlalchemy import select
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+
+    db_session.add(Product(
+        code="D161",
+        name="Mô tơ quạt D161",
+        price=169000,
+        is_active=True,
+        auto_reply_template=json.dumps([
+            {"text": "D161 ມໍເຕີພັດລົມ GARENDE 50W ລາຄາ 169,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/d161.jpg"]}
+        ]),
+    ))
+    await db_session.commit()
+
+    def build_botcake_msgs(prefix: str):
+        return {
+            "messages": [
+                {
+                    "id": f"{prefix}_notice",
+                    "message": "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình. (Link Facebook)",
+                    "from": {"id": "p1", "name": "Royal Home"},
+                },
+                {
+                    "id": f"{prefix}_post",
+                    "message": "",
+                    "from": {"id": "p1", "name": "Botcake"},
+                    "source": "botcake",
+                    "attachments": [
+                        {
+                            "type": "post",
+                            "post": {"description": "D161/ ⚡ ມໍເຕີພັດລົມ GARENDE 50W - ປ່ຽນມໍເຕີໃໝ່"},
+                            "comment": {"content": "18ນີ້ວລາຄາທໍ່ໃດ"},
+                        }
+                    ],
+                },
+                {
+                    "id": f"{prefix}_greet",
+                    "message": "ສະບາຍດີ ທຸມມາ ອິນໜູແພງ",
+                    "from": {"id": "p1", "name": "Royal Home"},
+                },
+            ]
+        }
+
+    worker = PollingWorker()
+
+    # Case A: Khách mới hoàn toàn được Botcake mở Private Reply (kể cả conv_data có gắn comment_id nhưng type=INBOX)
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=build_botcake_msgs("new"))),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send_new,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_thumma_new", "type": "INBOX", "comment_id": "cmt_999", "page_id": "p1", "updated_at": "2026-12-17T19:33:00", "customers": [{"id": "u_thumma", "name": "ທຸມມາ ອິນໜູແພງ"}]},
+            sync_only=False,
+        )
+        assert mock_send_new.await_count == 1
+        assert "D161" in mock_send_new.await_args.args[1]
+        assert mock_send_new.await_args.kwargs.get("content_urls") == ["https://example.com/d161.jpg"]
+
+        # Poll lại ngay sau đó không được gửi trùng
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_thumma_new", "type": "INBOX", "comment_id": "cmt_999", "page_id": "p1", "updated_at": "2026-12-17T19:33:05", "customers": [{"id": "u_thumma", "name": "ທຸມມາ ອິນໜູແພງ"}]},
+            sync_only=False,
+        )
+        assert mock_send_new.await_count == 1
+
+    sc_new = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_thumma_new"))).scalar_one_or_none()
+    assert sc_new is None or not sc_new.staff_active
+
+    # Case B: Khách cũ đã từng chat mua hàng trước đây, hôm nay Botcake tự rep bình luận bài D161 → vẫn phải gửi câu trả lời nhanh D161!
+    old_t = datetime.utcnow() - timedelta(days=5)
+    old_conv = Conversation(
+        pancake_conversation_id="p1_thumma_returning",
+        page_id="p1",
+        customer_name="ທຸມມາ ອິນໜູແພງ",
+        detected_language=Language.LAO,
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+        order_notified=False,
+        first_customer_message_at=old_t,
+        last_customer_message_at=old_t,
+        last_ai_message_at=old_t,
+    )
+    db_session.add(old_conv)
+    await db_session.commit()
+    await db_session.refresh(old_conv)
+    db_session.add(Message(
+        conversation_id=old_conv.id,
+        pancake_message_id="old_ai_1",
+        sender=MessageSender.AI,
+        content="Tin tư vấn sản phẩm cũ",
+        processed=True,
+        created_at=old_t,
+    ))
+    await db_session.commit()
+
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=build_botcake_msgs("ret"))),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send_ret,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_thumma_returning", "type": "INBOX", "comment_id": "cmt_888", "page_id": "p1", "updated_at": "2026-12-17T19:35:00", "customers": [{"id": "u_thumma2", "name": "ທຸມມາ ອິນໜູແພງ"}]},
+            sync_only=False,
+        )
+        assert mock_send_ret.await_count == 1
+        assert "D161" in mock_send_ret.await_args.args[1]
+        assert mock_send_ret.await_args.kwargs.get("content_urls") == ["https://example.com/d161.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_botcake_duplicate_same_post_dmt34_sends_once_and_staff_dot_stops(db_session):
+    import json
+    from app.models.product import Product
+    from app.models.staff import StaffControl
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+    from app.services.staff_control import _ai_last_sent
+    from sqlalchemy import select
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+    _ai_last_sent.clear()
+
+    db_session.add_all([
+        Product(
+            code="DMT34",
+            name="Kéo cắt cành DMT34",
+            price=189000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "DMT34 ກຳລັງຈັດໂປຣ 189,000 ກີບ ສົ່ງຟຣີທົ່ວປະເທດ!", "photos": ["https://example.com/dmt34.jpg"]}
+            ]),
+        ),
+        Product(
+            code="V40",
+            name="Máy buộc thép V40",
+            price=299000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "V40 ເຄື່ອງມືມັດເຫຼັກກ້າ ລາຄາ 299,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/v40.jpg"]}
+            ]),
+        ),
+    ])
+    await db_session.commit()
+
+    def build_pr_msgs(idx: int, code: str = "DMT34"):
+        desc = (
+            "DMT34/ 🔥 ຕົວຊ່ວຍຂອງໃຈຄົນຮັກສວນ!"
+            if code == "DMT34"
+            else "V40 🔧 ເຄື່ອງມືມັດເຫຼັກກ້າອັດຕະໂນມັດ"
+        )
+        return [
+            {
+                "id": f"m_{code}_{idx}_notice",
+                "message": "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình. (Link Facebook)",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+            {
+                "id": f"m_{code}_{idx}_post",
+                "message": "",
+                "from": {"id": "p1", "name": "Botcake"},
+                "source": "botcake",
+                "attachments": [
+                    {
+                        "type": "post",
+                        "post": {"description": desc},
+                        "comment": {"content": "ລາຄາ"},
+                    }
+                ],
+            },
+            {
+                "id": f"m_{code}_{idx}_greet",
+                "message": "ສະບາຍດີ ດອກໄກ່ຕີພະມ້າຕໍ່ຄົນ ຕ່ອຍ",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+        ]
+
+    worker = PollingWorker()
+    batch1 = build_pr_msgs(1, "DMT34") + build_pr_msgs(2, "DMT34")[:-1]
+
+    # Sub-case 1 & 2: Botcake đẩy cùng bài DMT34 2 lần liên tiếp (không có dấu ".") -> chỉ gửi 1 lần Câu trả lời nhanh
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value={"messages": batch1})),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_dup_dmt34", "type": "INBOX", "comment_id": "c_1", "page_id": "p1", "updated_at": "2026-12-17T20:57:00", "customers": [{"id": "u_d1", "name": "ດອກໄກ່"}]},
+            sync_only=False,
+        )
+        assert mock_send.await_count == 1
+        assert "DMT34" in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/dmt34.jpg"]
+
+        # Poll kế tiếp Botcake đẩy thêm lần nữa cùng bài DMT34 -> KHÔNG gửi trùng lần 2 (kể cả khi hết rate limit)
+        _ai_last_sent.clear()
+        batch2 = batch1 + build_pr_msgs(3, "DMT34")
+        with patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value={"messages": batch2})):
+            await worker._process_conversation(
+                db_session,
+                {"id": "p1_dup_dmt34", "type": "INBOX", "comment_id": "c_2", "page_id": "p1", "updated_at": "2026-12-17T20:57:10", "customers": [{"id": "u_d1", "name": "ດອກໄກ່"}]},
+                sync_only=False,
+            )
+            assert mock_send.await_count == 1
+
+    # Sub-case 2b: Khách hỏi tiếp sau khi đã nhận DMT34 -> không gửi lại mẫu DMT34 mà gọi AI trả lời
+    _ai_last_sent.clear()
+    batch_cust_q = batch1 + build_pr_msgs(3, "DMT34") + [
+        {"id": "m_dmt34_cust_q", "message": "ລາຄາເທົ່າໃດ?", "from": {"id": "u_d1", "name": "ດອກໄກ່"}}
+    ]
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value={"messages": batch_cust_q})),
+        patch(
+            "app.services.conversation_service.ai_engine.generate_reply",
+            new=AsyncMock(return_value={
+                "reply": "DMT34 ລາຄາ 189,000 ກີບເຈົ້າ!",
+                "language": Language.LAO,
+                "is_escalate": False,
+                "is_order_confirmed": False,
+                "order_data": None,
+            }),
+        ) as mock_ai,
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send_ai,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_dup_dmt34", "type": "INBOX", "comment_id": "c_2", "page_id": "p1", "updated_at": "2026-12-17T20:57:20", "customers": [{"id": "u_d1", "name": "ດອກໄກ່"}]},
+            sync_only=False,
+        )
+        mock_ai.assert_awaited_once()
+        assert mock_ai.await_args.kwargs["matched_product"].code == "DMT34"
+        from app.services.conversation_service import ConversationService
+        assert mock_send_ai.await_count == 2
+        assert "189,000" in mock_send_ai.await_args_list[0].args[1]
+        assert mock_send_ai.await_args_list[1].args[1] == ConversationService.DEFAULT_PRICE_QUOTE_FOOTER
+
+    # Sub-case 3: Cùng ngày đó nhưng đổi sang MÃ KHÁC (V40) -> PHẢI gửi câu trả lời nhanh của V40!
+    _ai_last_sent.clear()
+    batch_v40 = batch_cust_q + build_pr_msgs(4, "V40")
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value={"messages": batch_v40})),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send_v40,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_dup_dmt34", "type": "INBOX", "comment_id": "c_v40", "page_id": "p1", "updated_at": "2026-12-17T21:00:00", "customers": [{"id": "u_d1", "name": "ດອກໄກ່"}]},
+            sync_only=False,
+        )
+        assert mock_send_v40.await_count == 1
+        assert "V40" in mock_send_v40.await_args.args[1]
+        assert mock_send_v40.await_args.kwargs.get("content_urls") == ["https://example.com/v40.jpg"]
+
+    # Sub-case 4: Đúng kịch bản ảnh 3 - có dấu chấm "." do nhân viên gửi ở cuối -> bot PHẢI DỪNG, gửi 0 tin!
+    _ai_last_sent.clear()
+    batch_with_dot = build_pr_msgs(10, "DMT34") + build_pr_msgs(11, "DMT34")[:-1] + [
+        {"id": "m_staff_dot", "message": ".", "from": {"id": "p1", "name": "Nhân viên Sale"}}
+    ]
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value={"messages": batch_with_dot})),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send_dot,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_dot_dmt34", "type": "INBOX", "comment_id": "c_dot", "page_id": "p1", "updated_at": "2026-12-17T20:58:00", "customers": [{"id": "u_d2", "name": "Khách chấm"}]},
+            sync_only=False,
+        )
+        assert mock_send_dot.await_count == 0
+
+        sc_dot = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_dot_dmt34"))).scalar_one_or_none()
+        assert sc_dot is not None and sc_dot.staff_active is True
+
+        # Kể cả khi timeout 3s nhân viên trôi qua và Botcake đẩy tiếp DMT34 lần nữa, đã có "." của nhân viên trên bài DMT34 thì vẫn không gửi
+        sc_dot.staff_active = False
+        await db_session.commit()
+        batch_after_dot = batch_with_dot + build_pr_msgs(12, "DMT34")
+        with patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value={"messages": batch_after_dot})):
+            await worker._process_conversation(
+                db_session,
+                {"id": "p1_dot_dmt34", "type": "INBOX", "comment_id": "c_dot2", "page_id": "p1", "updated_at": "2026-12-17T20:58:15", "customers": [{"id": "u_d2", "name": "Khách chấm"}]},
+                sync_only=False,
+            )
+            assert mock_send_dot.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_returning_customer_thai_ad_notice_dmt21_sends_quick_reply_immediately(db_session):
+    import json
+    from datetime import datetime, timedelta
+    from app.models.product import Product
+    from app.models.staff import StaffControl
+    from app.workers.polling_worker import PollingWorker, _processed_message_ids, _last_conversation_check
+    from app.services.staff_control import _ai_last_sent
+    from sqlalchemy import select
+
+    _processed_message_ids.clear()
+    _last_conversation_check.clear()
+    _ai_last_sent.clear()
+
+    db_session.add_all([
+        Product(
+            code="HV03686",
+            name="Sản phẩm cũ HV03686",
+            price=150000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "HV03686 ລາຄາ 150,000 ກີບ", "photos": ["https://example.com/hv03686.jpg"]}
+            ]),
+        ),
+        Product(
+            code="DMT21",
+            name="Vỉ hấp inox DMT21",
+            price=129000,
+            is_active=True,
+            auto_reply_template=json.dumps([
+                {"text": "DMT21 ຊຶ້ງໜຶ້ງສະແຕນເລດ ລາຄາ 129,000 ກີບ ສົ່ງຟຣີ!", "photos": ["https://example.com/dmt21.jpg"]}
+            ]),
+        ),
+    ])
+    await db_session.commit()
+
+    old_t = datetime.utcnow() - timedelta(days=30)
+    conv = Conversation(
+        pancake_conversation_id="p1_phaya_dmt21",
+        page_id="p1",
+        customer_name="ຜ້າຍ ຈິດທະຈອນ",
+        detected_language=Language.LAO,
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+        order_notified=False,
+        first_customer_message_at=old_t,
+        last_customer_message_at=old_t,
+    )
+    db_session.add(conv)
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    db_session.add(
+        Message(
+            conversation_id=conv.id,
+            pancake_message_id="m_old_hv03686",
+            sender=MessageSender.STAFF,
+            content="👉 ສົນໃຈສັ່ງຊື້ - ກະລຸນາຝາກເບີໂທຕິດຕໍ່ ☎️ /HV03686 - NA173",
+            processed=True,
+            created_at=old_t,
+        )
+    )
+    await db_session.commit()
+
+    fake_msgs = {
+        "messages": [
+            {
+                "id": "m_th_ad_notice",
+                "message": "ຜ້າຍ ຈິດທະຈອນ ตอบกลับโฆษณา",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+            {
+                "id": "m_th_greet",
+                "message": "ສະບາຍດີ ຜ້າຍ! ເຮົາສາມາດຊ່ວຍຫຍັງທ່ານໄດ້ແດ່?",
+                "from": {"id": "p1", "name": "Royal Home"},
+            },
+            {
+                "id": "m_th_ad_card",
+                "message": "",
+                "from": {"id": "p1", "name": "Royal Home"},
+                "attachments": [
+                    {
+                        "ad_id": "120252425924410267",
+                        "title": "13/12-DMT21",
+                        "description": "DMT21/ 🔥 ລາວມືແລ້ວຕ້ອງມີ! ນໍ້າຕາໜ້າສະແຕນເລດ ແຂງແຮງ ທົນທານ",
+                    }
+                ],
+            },
+            {
+                "id": "m_th_cust_q",
+                "message": "ສິນຄ້າຊິ້ນນີ້ລາຄາເທົ່າໃດ?",
+                "from": {"id": "u_phaya", "name": "ຜ້າຍ ຈິດທະຈອນ"},
+            },
+        ]
+    }
+
+    worker = PollingWorker()
+    with (
+        patch("app.workers.polling_worker.pancake_inbox.get_conversation_messages", new=AsyncMock(return_value=fake_msgs)),
+        patch("app.services.conversation_service.pancake_inbox.send_message", new=AsyncMock(return_value={"success": True})) as mock_send,
+    ):
+        await worker._process_conversation(
+            db_session,
+            {"id": "p1_phaya_dmt21", "type": "INBOX", "page_id": "p1", "updated_at": "2026-12-17T22:30:00", "customers": [{"id": "u_phaya", "name": "ຜ້າຍ ຈິດທະຈອນ"}]},
+            sync_only=False,
+        )
+        assert mock_send.await_count == 1
+        assert "DMT21" in mock_send.await_args.args[1]
+        assert mock_send.await_args.kwargs.get("content_urls") == ["https://example.com/dmt21.jpg"]
+
+    sc = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_phaya_dmt21"))).scalar_one_or_none()
+    assert sc is None or not sc.staff_active

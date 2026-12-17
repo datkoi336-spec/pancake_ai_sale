@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.config import get_settings
@@ -212,16 +212,27 @@ class ConversationService:
                 customer_name=sender_name if sender_type == "customer" else None,
             )
 
-            # 2. Xác định sender enum (nếu là Card quảng cáo / thông báo quảng cáo đến từ Page thì lưu là SYSTEM để không khóa AI)
+            # 2. Xác định sender enum (nếu là Card quảng cáo / tin chào Botcake/Page tự động thì lưu là SYSTEM để không khóa AI)
             low_msg = (message_text or "").lower()
             raw_str = json.dumps(raw_payload, ensure_ascii=False) if isinstance(raw_payload, dict) else str(raw_payload or "")
             is_ad_system = sender_type == "staff" and (
                 "đã trả lời một quảng cáo" in low_msg
                 or "replied to an ad" in low_msg
                 or "ຕອບກັບໂຄສະນາ" in low_msg
+                or "ตอบกลับโฆษณา" in low_msg
+                or "bạn đang phản hồi bình luận của người dùng" in low_msg
+                or "you are replying to a user's comment" in low_msg
+                or "คุณกำลังตอบกลับความคิดเห็น" in low_msg
+                or self._is_automated_page_greeting(message_text, raw_payload)
                 or (
                     message_text.startswith("[Quảng cáo/Đính kèm]:")
-                    and ("ad_id" in raw_str or "post_attachments" in raw_str or '"type": "post"' in raw_str or '"type":"post"' in raw_str)
+                    and (
+                        "ad_id" in raw_str
+                        or "post_attachments" in raw_str
+                        or '"type": "post"' in raw_str
+                        or '"type":"post"' in raw_str
+                        or '"comment"' in raw_str.lower()
+                    )
                 )
             )
             if is_ad_system:
@@ -452,6 +463,12 @@ class ConversationService:
             for att in (msg_obj.get("attachments") or []):
                 if not isinstance(att, dict):
                     continue
+                post_obj = att.get("post")
+                if isinstance(post_obj, dict):
+                    for key in ("description", "message", "body", "caption", "text"):
+                        val = post_obj.get(key)
+                        if val and isinstance(val, str) and val.strip():
+                            parts.append(val.strip())
                 for pa in (att.get("post_attachments") or []):
                     if isinstance(pa, dict):
                         for key in ("description", "message", "body", "caption", "text"):
@@ -479,66 +496,278 @@ class ConversationService:
             return "\n".join(clean_lines)
         return ""
 
+    @staticmethod
+    def _is_automated_page_greeting(message_text: str, raw_payload: Optional[dict | str] = None) -> bool:
+        """Nhận diện tin chào tự động của Botcake/Page (không phải nhân viên thật vào rep)."""
+        txt = (message_text or "").strip()
+        if not txt or len(txt) >= 120:
+            return False
+        has_price_or_tag = bool(
+            re.search(r"\d+[.,]000|ກີບ|\bkip\b", txt, re.IGNORECASE)
+            or "HV0" in txt.upper()
+        )
+        if has_price_or_tag:
+            return False
+        low = txt.lower()
+        if any(
+            kw in low
+            for kw in (
+                "bạn đang phản hồi bình luận của người dùng",
+                "you are replying to a user's comment",
+                "คุณกำลังตอบกลับความคิดเห็น",
+                "đã trả lời một quảng cáo",
+                "replied to an ad",
+                "ຕອບກັບໂຄສະນາ",
+                "ตอบกลับโฆษณา",
+                "dmt53",
+                "ສະແດງຄວາມຍິນດີ",
+                "ລູກຄ້າໂຊກດີ",
+                "ຊ່ວຍຫຍັງທ່ານໄດ້ແດ່",
+                "ຊ່ວຍຫຍັງໄດ້ແດ່",
+                "giúp gì cho bạn",
+                "có thể giúp gì",
+                "ช่วยอะไรคุณได้บ้าง",
+                "มีอะไรให้ช่วย",
+            )
+        ):
+            return True
+        raw_str = ""
+        if isinstance(raw_payload, dict):
+            raw_str = json.dumps(raw_payload, ensure_ascii=False).lower()
+        elif isinstance(raw_payload, str):
+            raw_str = raw_payload.lower()
+        if raw_str and ('"botcake"' in raw_str or '"is_botcake": true' in raw_str or '"is_botcake":true' in raw_str):
+            return True
+        return False
+
+    async def _find_latest_post_product(
+        self,
+        db: AsyncSession,
+        conv_id: int,
+        cur_msg: Optional[Message] = None,
+        cur_attachment_text: str = "",
+    ) -> tuple[Optional[Any], Optional[int]]:
+        """Tìm sản phẩm mới nhất dựa trên CONTENT bài viết/quảng cáo gần nhất trong hội thoại."""
+        from app.services.product_service import product_service
+
+        if cur_msg is not None:
+            cur_post_content = self._extract_post_content(
+                getattr(cur_msg, "raw_payload", None),
+                f"[Quảng cáo/Đính kèm]: {cur_attachment_text}" if cur_attachment_text else "",
+            )
+            if cur_post_content:
+                matched = await product_service.find_product_in_text(db, "", cur_post_content)
+                if matched:
+                    return matched, getattr(cur_msg, "id", None)
+
+        hist_stmt = (
+            select(Message.id, Message.sender, Message.content, Message.raw_payload)
+            .where(Message.conversation_id == conv_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(25)
+        )
+        hist_rows = (await db.execute(hist_stmt)).all()
+        for m_id, _h_sender, h_content, h_raw in hist_rows:
+            raw_low = (h_raw or "").lower()
+            is_ad_msg = (
+                (h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"))
+                or (h_raw and (
+                    "ad_id" in raw_low
+                    or "post_attachments" in raw_low
+                    or '"type": "post"' in raw_low
+                    or '"type":"post"' in raw_low
+                    or '"post"' in raw_low
+                    or '"comment"' in raw_low
+                ))
+            )
+            if not is_ad_msg:
+                continue
+            post_content = self._extract_post_content(h_raw, h_content or "")
+            if post_content:
+                matched = await product_service.find_product_in_text(db, "", post_content)
+                if matched:
+                    return matched, m_id
+        return None, None
+
+    async def _ai_already_replied_since(
+        self, db: AsyncSession, conversation_id: int, since_message_id: Optional[int]
+    ) -> bool:
+        """Kiểm tra AI đã phản hồi bất kỳ tin nào sau bài viết/quảng cáo anchor chưa."""
+        if since_message_id is None:
+            return False
+        stmt = (
+            select(Message.id)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.sender == MessageSender.AI,
+                Message.id > since_message_id,
+            )
+            .limit(1)
+        )
+        return (await db.execute(stmt)).scalar_one_or_none() is not None
+
+    async def _quick_reply_already_sent_for_product_today(
+        self,
+        db: AsyncSession,
+        conversation_id: int,
+        product: Any,
+        customer_name: str = "",
+        check_staff_intervention: bool = False,
+    ) -> bool:
+        """
+        Kiểm tra trong hôm nay (từ 00:00 giờ Lào/VN) bot đã gửi Câu trả lời nhanh
+        cho đúng mã sản phẩm `product` trong hội thoại này chưa — tránh gửi trùng 2 lần
+        khi Botcake đẩy 2 bài cùng mã (VD: DMT34 → DMT34) hoặc khách bấm cùng 1 quảng cáo 2 lần.
+        Nếu `check_staff_intervention=True`, cũng chặn khi nhân viên thật (VD: gửi dấu ".")
+        đã can thiệp sau card cùng mã sản phẩm trong hôm nay.
+        """
+        from app.services.product_service import product_service
+
+        if not product or not getattr(product, "code", None):
+            return False
+
+        target_code = product.code.strip().upper()
+        today_start = self.get_today_start_utc()
+
+        # Chuẩn bị dấu hiệu text từ mẫu auto_reply_template của sản phẩm
+        template_sigs: list[str] = []
+        raw_tpl = (getattr(product, "auto_reply_template", None) or "").strip()
+        if raw_tpl:
+            try:
+                steps = json.loads(raw_tpl) if raw_tpl.startswith("[") else [{"text": raw_tpl, "photos": []}]
+            except Exception:
+                steps = [{"text": raw_tpl, "photos": []}]
+            for step in steps:
+                s_txt = (step.get("text") or "").replace("#{FULL_NAME}", customer_name or "").strip()
+                norm_txt = " ".join(s_txt.split()).lower()
+                if len(norm_txt) >= 15:
+                    template_sigs.append(norm_txt[:45])
+
+        stmt = (
+            select(Message.id, Message.sender, Message.content, Message.raw_payload)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.created_at >= today_start,
+            )
+            .order_by(Message.created_at.asc(), Message.id.asc())
+        )
+        rows = (await db.execute(stmt)).all()
+
+        seen_target_card = False
+        for _m_id, sender, content, raw_p in rows:
+            raw_low = (raw_p or "").lower()
+            is_ad_msg = (
+                bool(content and content.startswith("[Quảng cáo/Đính kèm]:"))
+                or bool(raw_p and (
+                    "ad_id" in raw_low
+                    or "post_attachments" in raw_low
+                    or '"type": "post"' in raw_low
+                    or '"type":"post"' in raw_low
+                    or '"post"' in raw_low
+                    or '"comment"' in raw_low
+                ))
+            )
+            if is_ad_msg:
+                post_content = self._extract_post_content(raw_p, content or "")
+                if post_content:
+                    matched = await product_service.find_product_in_text(db, "", post_content)
+                    if matched and matched.code:
+                        seen_target_card = (matched.code.strip().upper() == target_code)
+                continue
+
+            if sender == MessageSender.AI:
+                if seen_target_card:
+                    return True
+                norm_ai = " ".join((content or "").split()).lower()
+                if template_sigs and any(sig in norm_ai for sig in template_sigs):
+                    return True
+            elif check_staff_intervention and sender == MessageSender.STAFF and seen_target_card:
+                if not self._is_automated_page_greeting(content or "", raw_p):
+                    return True
+
+        return False
+
     async def maybe_send_private_reply_quick_reply(
         self,
         db: AsyncSession,
         conv: Conversation,
     ) -> bool:
         """
-        Xử lý hội thoại INBOX được mở tự động từ bình luận bài viết (Private Reply):
+        Xử lý hội thoại INBOX được mở tự động từ bình luận bài viết (Private Reply / Botcake):
         VD: "Bạn đang phản hồi bình luận của người dùng về bài viết trên Trang của mình"
-            + Card bài viết có CONTENT chứa mã sản phẩm (VD: DMT43/...)
-            + Tin chào ngắn "ສະບາຍດີ <Tên khách>"
-        Khi AI chưa gửi tin nào và nhân viên chưa gửi câu trả lời nhanh → tự động gửi ngay
-        Câu trả lời nhanh + ảnh sản phẩm đúng mã trong CONTENT bài viết!
+            + Card bài viết có CONTENT chứa mã sản phẩm (VD: D161/, DMT43/...)
+            + Tin chào ngắn từ Botcake/Page "ສະບາຍດີ <Tên khách>"
+        Áp dụng cho CẢ khách mới lẫn khách cũ miễn bài viết mới nhất chưa được AI/Sale gửi Câu trả lời nhanh!
         """
-        if not settings.AI_ENABLED_GLOBAL or not conv.ai_enabled or conv.last_ai_message_at is not None:
+        if not settings.AI_ENABLED_GLOBAL or not conv.ai_enabled:
             return False
 
         lock = get_conversation_lock(conv.pancake_conversation_id)
         async with lock:
             await db.refresh(conv)
-            if not conv.ai_enabled or conv.last_ai_message_at is not None:
+            if not conv.ai_enabled:
+                return False
+
+            can_send, _reason = await staff_control.can_ai_send(db, conv.pancake_conversation_id)
+            if not can_send:
                 return False
 
             rows = (
                 await db.execute(
-                    select(Message.sender, Message.content, Message.raw_payload)
+                    select(Message.id, Message.sender, Message.content, Message.raw_payload)
                     .where(Message.conversation_id == conv.id)
                     .order_by(Message.created_at.desc(), Message.id.desc())
-                    .limit(15)
+                    .limit(20)
                 )
             ).all()
             if not rows:
                 return False
 
-            # Phải là hội thoại Private Reply từ bình luận bài viết và chưa có tin AI nào
+            matched_product, anchor_msg_id = await self._find_latest_post_product(db, conv.id)
+            if not matched_product or not matched_product.auto_reply_template or anchor_msg_id is None:
+                return False
+
+            # Phải có dấu hiệu Private Reply bình luận gắn với bài viết mới nhất
             has_private_reply_marker = False
-            for sender, content, raw_p in rows:
-                if sender == MessageSender.AI:
-                    return False
+            for m_id, sender, content, raw_p in rows:
+                if m_id < anchor_msg_id - 3:
+                    continue
                 low_c = (content or "").lower()
-                if "bạn đang phản hồi bình luận của người dùng" in low_c:
+                raw_low = (raw_p or "").lower()
+                if (
+                    "bạn đang phản hồi bình luận của người dùng" in low_c
+                    or "you are replying to a user's comment" in low_c
+                    or "คุณกำลังตอบกลับความคิดเห็น" in low_c
+                    or '"comment"' in raw_low
+                    or '"botcake"' in raw_low
+                ):
                     has_private_reply_marker = True
-                if raw_p and '"comment"' in raw_p.lower():
-                    has_private_reply_marker = True
+                # Nếu có nhân viên thật nhắn sau card bài viết (không phải tin chào Botcake/Page) thì không chen vào
+                if m_id > anchor_msg_id and sender == MessageSender.STAFF:
+                    if not self._is_automated_page_greeting(content or "", raw_p):
+                        return False
             if not has_private_reply_marker:
                 return False
 
-            # Tìm mã sản phẩm CHỈ từ CONTENT bài viết đính kèm
-            from app.services.product_service import product_service
-            matched_product = None
-            for _, h_content, h_raw in rows:
-                post_content = self._extract_post_content(h_raw, h_content or "")
-                if post_content:
-                    matched_product = await product_service.find_product_in_text(db, "", post_content)
-                    if matched_product:
-                        break
-            if not matched_product or not matched_product.auto_reply_template:
+            if await self._ai_already_replied_since(db, conv.id, anchor_msg_id):
                 return False
 
-            # Nếu nhân viên đã gửi câu trả lời nhanh / báo giá rồi thì không gửi trùng
-            if await self._staff_already_sent_quick_reply(db, conv.id, matched_product.code):
+            if await self._staff_already_sent_quick_reply(
+                db, conv.id, matched_product.code, since_message_id=anchor_msg_id
+            ):
+                return False
+
+            if await self._quick_reply_already_sent_for_product_today(
+                db,
+                conv.id,
+                matched_product,
+                customer_name=conv.customer_name or "",
+                check_staff_intervention=True,
+            ):
+                logger.info(
+                    f"🔁 Private Reply INBOX ({conv.pancake_conversation_id}): mã {matched_product.code} "
+                    "đã gửi câu trả lời nhanh (hoặc nhân viên đã can thiệp) hôm nay → bỏ qua không gửi trùng"
+                )
                 return False
 
             try:
@@ -612,8 +841,24 @@ class ConversationService:
         """Xử lý logic khớp mã SP, gọi AI và gửi phản hồi cho khách"""
         pancake_conversation_id = conv.pancake_conversation_id
         if True:
-            # 6a-0. Nếu bot hoặc nhân viên đã gửi SĐT (hoặc hồ sơ đã có SĐT) → không tự động trả lời nữa
-            if (conv.customer_phone or "").strip():
+            # 6b-pre. Xác định bài viết/quảng cáo mới nhất & trạng thái đã trả lời sau bài viết đó chưa
+            matched_product, anchor_msg_id = await self._find_latest_post_product(
+                db, conv.id, cur_msg=msg, cur_attachment_text=attachment_text
+            )
+            product_code = matched_product.code if matched_product else None
+            if matched_product:
+                logger.info(f"🏷️ Khớp mã sản phẩm từ CONTENT bài viết: {product_code} → {matched_product.name}")
+
+            has_new_ad_anchor = anchor_msg_id is not None and anchor_msg_id != getattr(msg, "id", None)
+            ai_replied_after_ad = (
+                await self._ai_already_replied_since(db, conv.id, anchor_msg_id)
+                if anchor_msg_id is not None
+                else (conv.last_ai_message_at is not None)
+            )
+            is_fresh_ad_session = bool(has_new_ad_anchor and not ai_replied_after_ad)
+
+            # 6a-0. Nếu bot hoặc nhân viên đã gửi SĐT (hoặc hồ sơ đã có SĐT) trong lượt tư vấn hiện tại → không tự động trả lời nữa
+            if not has_new_ad_anchor and (conv.customer_phone or "").strip():
                 logger.info(f"🛑 Hội thoại {pancake_conversation_id} đã có SĐT → AI không tự động trả lời")
                 msg.processed = True
                 await db.commit()
@@ -625,9 +870,10 @@ class ConversationService:
                     Message.conversation_id == conv.id,
                     Message.sender.in_([MessageSender.STAFF, MessageSender.AI]),
                 )
-                .order_by(Message.created_at.desc())
-                .limit(30)
             )
+            if has_new_ad_anchor and anchor_msg_id is not None:
+                shop_msgs_stmt = shop_msgs_stmt.where(Message.id > anchor_msg_id)
+            shop_msgs_stmt = shop_msgs_stmt.order_by(Message.created_at.desc()).limit(30)
             shop_texts = (await db.execute(shop_msgs_stmt)).scalars().all()
             if any(ai_engine.has_real_phone(t) for t in shop_texts if t):
                 logger.info(f"🛑 Bot/nhân viên đã gửi SĐT trong {pancake_conversation_id} → AI dừng trả lời")
@@ -635,7 +881,7 @@ class ConversationService:
                 await db.commit()
                 return
 
-            # 6a. Kiểm tra NGAY TỪ ĐẦU: nếu khách đã gửi đủ SĐT + địa chỉ (kể cả ngay tin nhắn đầu tiên)
+            # 6a. Kiểm tra NGAY TỪ ĐẦU: nếu khách đã gửi đủ SĐT + địa chỉ (trong lượt tư vấn hiện tại)
             # thì KHÔNG gửi mẫu tự động hay AI nữa — chốt im lặng để sale tự lên đơn!
             cust_stmt = (
                 select(Message.content)
@@ -643,9 +889,10 @@ class ConversationService:
                     Message.conversation_id == conv.id,
                     Message.sender == MessageSender.CUSTOMER,
                 )
-                .order_by(Message.created_at.desc())
-                .limit(10)
             )
+            if has_new_ad_anchor and anchor_msg_id is not None:
+                cust_stmt = cust_stmt.where(Message.id > anchor_msg_id)
+            cust_stmt = cust_stmt.order_by(Message.created_at.desc()).limit(10)
             cust_msgs = list((await db.execute(cust_stmt)).scalars().all())
             if message_text and message_text not in cust_msgs:
                 cust_msgs.insert(0, message_text)
@@ -744,44 +991,7 @@ class ConversationService:
                 await db.commit()
                 return
 
-            # 6b. QUY TẮC BẮT BUỘC: Chỉ lấy mã sản phẩm từ CONTENT bài viết/quảng cáo
-            # Không lấy mã từ tên ảnh, URL ảnh, tiêu đề bài viết, tin nhắn khách hàng hoặc tên hội thoại.
-            from app.services.product_service import product_service
-            matched_product = None
-
-            # Bước 1: Kiểm tra CONTENT bài viết gắn trực tiếp ở tin nhắn hiện tại (nếu có)
-            cur_post_content = self._extract_post_content(
-                getattr(msg, "raw_payload", None),
-                f"[Quảng cáo/Đính kèm]: {attachment_text}" if attachment_text else "",
-            )
-            if cur_post_content:
-                matched_product = await product_service.find_product_in_text(db, "", cur_post_content)
-
-            # Bước 2: Tìm bài viết/quảng cáo gần nhất trong lịch sử hội thoại và đọc trực tiếp CONTENT của bài viết đó
-            if not matched_product:
-                hist_stmt = (
-                    select(Message.sender, Message.content, Message.raw_payload)
-                    .where(Message.conversation_id == conv.id)
-                    .order_by(Message.created_at.desc())
-                    .limit(20)
-                )
-                hist_rows = (await db.execute(hist_stmt)).all()
-                for h_sender, h_content, h_raw in hist_rows:
-                    is_ad_msg = (
-                        (h_content and h_content.startswith("[Quảng cáo/Đính kèm]:"))
-                        or (h_raw and ("ad_id" in h_raw or "post_attachments" in h_raw))
-                    )
-                    if not is_ad_msg:
-                        continue
-                    post_content = self._extract_post_content(h_raw, h_content or "")
-                    if post_content:
-                        matched_product = await product_service.find_product_in_text(db, "", post_content)
-                        if matched_product:
-                            break
-
-            product_code = matched_product.code if matched_product else None
-            if matched_product:
-                logger.info(f"🏷️ Khớp mã sản phẩm từ CONTENT bài viết: {product_code} → {matched_product.name}")
+            # 6b. (Mã sản phẩm & anchor_msg_id đã xác định chuẩn từ CONTENT bài viết mới nhất ở bước 6b-pre)
 
             # 6c. Nếu khách gửi tin nhắn thoại (audio) → Speech-to-Text (Lào/Thái/Việt) + AI phân tích & trả lời tiếng Lào
             if self._is_audio_message(message_text, attachment_text, getattr(msg, "raw_payload", None)):
@@ -974,13 +1184,48 @@ class ConversationService:
                     await self._log(db, "error", f"Gửi tin trả lời ảnh thất bại: {e}", pancake_conversation_id)
                 return
 
-            # 6c-bis. Nếu khách hỏi về điểm đến / giao hàng / ship / COD / nhà xe → gửi câu mẫu + ảnh cam kết
-            # (Khách mới chưa nhận mẫu sản phẩm của mã thì ưu tiên gửi câu chat + ảnh của mã sản phẩm trước)
-            is_new_with_product = (
-                conv.last_ai_message_at is None
-                and matched_product is not None
-                and bool(matched_product.auto_reply_template)
+            is_direct_code_cmd = bool(
+                product_code and message_text.strip().upper().startswith(f"/{product_code}")
             )
+            staff_sent_qr = False
+            already_sent_qr_today = False
+            if matched_product and matched_product.auto_reply_template and not is_direct_code_cmd:
+                staff_sent_qr = await self._staff_already_sent_quick_reply(
+                    db, conv.id, product_code, since_message_id=anchor_msg_id
+                )
+                if staff_sent_qr:
+                    logger.info(
+                        f"💬 Sale đã gửi câu trả lời nhanh ở {pancake_conversation_id} → bỏ qua mẫu tự động, chuyển AI chat với khách"
+                    )
+                else:
+                    already_sent_qr_today = await self._quick_reply_already_sent_for_product_today(
+                        db,
+                        conv.id,
+                        matched_product,
+                        customer_name=conv.customer_name or "",
+                        check_staff_intervention=False,
+                    )
+                    if already_sent_qr_today:
+                        logger.info(
+                            f"🔁 Đã gửi câu trả lời nhanh mã {product_code} hôm nay ở {pancake_conversation_id} "
+                            "→ không gửi trùng, chuyển AI trả lời"
+                        )
+
+            should_send_quick_reply = bool(
+                matched_product
+                and matched_product.auto_reply_template
+                and not staff_sent_qr
+                and not already_sent_qr_today
+                and (
+                    is_direct_code_cmd
+                    or conv.last_ai_message_at is None
+                    or is_fresh_ad_session
+                )
+            )
+
+            # 6c-bis. Nếu khách hỏi về điểm đến / giao hàng / ship / COD / nhà xe → gửi câu mẫu + ảnh cam kết
+            # (Khách mới hoặc khách cũ vừa bấm vào bài/quảng cáo mới chưa nhận mẫu của mã → ưu tiên gửi Câu trả lời nhanh + ảnh SP trước)
+            is_new_with_product = should_send_quick_reply
             if not is_new_with_product and self._is_delivery_destination_query(message_text):
                 import os
                 lang = Language.LAO if settings.FORCE_LAO_ONLY else ai_engine.detect_language(message_text)
@@ -1002,26 +1247,8 @@ class ConversationService:
                     await self._log(db, "error", f"Gửi tin điểm đến thất bại: {e}", pancake_conversation_id)
                 return
 
-            # Nếu có tin nhắn tự động cài sẵn cho mã SP và khách mới nhắn lần đầu (hoặc gõ trực tiếp /MÃ)
-            # Nhưng nếu sale ĐÃ gửi câu trả lời nhanh / thông tin SP rồi thì KHÔNG gửi lại mẫu nữa → chuyển sang AI chat với khách
-            is_direct_code_cmd = bool(
-                product_code and message_text.strip().upper().startswith(f"/{product_code}")
-            )
-            staff_sent_qr = False
-            if matched_product and matched_product.auto_reply_template and not is_direct_code_cmd:
-                staff_sent_qr = await self._staff_already_sent_quick_reply(db, conv.id, product_code)
-                if staff_sent_qr:
-                    logger.info(
-                        f"💬 Sale đã gửi câu trả lời nhanh ở {pancake_conversation_id} → bỏ qua mẫu tự động, chuyển AI chat với khách"
-                    )
-
-            if (
-                matched_product
-                and matched_product.auto_reply_template
-                and not staff_sent_qr
-                and (conv.last_ai_message_at is None or is_direct_code_cmd)
-            ):
-                lang = ai_engine.detect_language(message_text)
+            if should_send_quick_reply:
+                lang = Language.LAO if settings.FORCE_LAO_ONLY else ai_engine.detect_language(message_text)
                 conv.detected_language = lang
                 await db.commit()
                 try:
@@ -1053,6 +1280,7 @@ class ConversationService:
                     await self.save_message(
                         db, conv, MessageSender.AI, "\n\n".join(sent_texts) or "[Đã gửi ảnh sản phẩm]"
                     )
+                    conv.last_ai_message_at = datetime.utcnow()
                     msg.processed = True
                     await db.commit()
                     logger.info(f"⚡ Đã gửi {len(steps)} tin tự động + ảnh theo mã {product_code}")
@@ -1098,9 +1326,10 @@ class ConversationService:
                         Message.conversation_id == conv.id,
                         Message.sender == MessageSender.CUSTOMER,
                     )
-                    .order_by(Message.created_at.desc())
-                    .limit(10)
                 )
+                if has_new_ad_anchor and anchor_msg_id is not None:
+                    cust_stmt = cust_stmt.where(Message.id > anchor_msg_id)
+                cust_stmt = cust_stmt.order_by(Message.created_at.desc()).limit(10)
                 cust_msgs = list((await db.execute(cust_stmt)).scalars().all())
                 if ai_engine.has_phone_and_address(cust_msgs):
                     is_order_confirmed = True
@@ -1185,10 +1414,11 @@ class ConversationService:
         db: AsyncSession,
         conversation_id: int,
         product_code: Optional[str] = None,
+        since_message_id: Optional[int] = None,
     ) -> bool:
         """
         Kiểm tra sale đã gửi câu trả lời nhanh / thông tin sản phẩm trước đó chưa
-        (bỏ qua lời chào tự động ngắn của Pancake như 'ສະບາຍດີ ... DMT53').
+        (bỏ qua lời chào tự động ngắn của Pancake/Botcake như 'ສະບາຍດີ ... DMT53').
         """
         stmt = (
             select(Message.content)
@@ -1196,9 +1426,10 @@ class ConversationService:
                 Message.conversation_id == conversation_id,
                 Message.sender == MessageSender.STAFF,
             )
-            .order_by(Message.created_at.desc())
-            .limit(20)
         )
+        if since_message_id is not None:
+            stmt = stmt.where(Message.id > since_message_id)
+        stmt = stmt.order_by(Message.created_at.desc()).limit(20)
         staff_msgs = (await db.execute(stmt)).scalars().all()
         code_upper = (product_code or "").upper()
         for content in staff_msgs:
@@ -1213,6 +1444,7 @@ class ConversationService:
                 "đã trả lời một quảng cáo" in low
                 or "replied to an ad" in low
                 or "ຕອບກັບໂຄສະນາ" in low
+                or "ตอบกลับโฆษณา" in low
             ):
                 continue
             has_price_or_tag = bool(

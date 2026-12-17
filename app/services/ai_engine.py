@@ -611,9 +611,11 @@ class AIEngine:
         history = []
         noise_phrases = (
             "bạn đang phản hồi bình luận của người dùng",
+            "คุณกำลังตอบกลับความคิดเห็น",
             "đã trả lời một quảng cáo",
             "replied to an ad",
             "ຕອບກັບໂຄສະນາ",
+            "ตอบกลับโฆษณา",
         )
         for msg in messages:
             content = msg.content or ""

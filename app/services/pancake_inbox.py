@@ -483,6 +483,11 @@ class PancakeInboxService:
                 for key in ("description", "message", "text", "body", "caption"):
                     if att.get(key):
                         att_parts.append(str(att[key]))
+                post_obj = att.get("post")
+                if isinstance(post_obj, dict):
+                    for key in ("description", "message", "text", "body", "caption"):
+                        if post_obj.get(key):
+                            att_parts.append(str(post_obj[key]))
                 for pa in (att.get("post_attachments") or []):
                     if isinstance(pa, dict):
                         for key in ("description", "message", "text", "body", "caption"):

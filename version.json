@@ -1,9 +1,9 @@
 {
-  "version": "1.1.11",
-  "released_at": "2026-12-15T12:52:25.029756+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.11/pancake_ai_sale-v1.1.11.zip",
-  "sha256": "6f5986fcb64ef69974f78d3fe9ce96380b9e9906a50304e6e4cde9a265c74148",
-  "signature": "9Dvc-v8HIk3B91xyfv8G4Aqu0q2qUiuA_1TAmOSMoqRpJZwli5VhzHy-DV1XHMTsXWgs8O7hbugDRf_jZOTjAg",
-  "changelog": "Tu dong gui cau mac dinh xin SDT/dia chi & COD/freeship sau tin bao gia, khoa mat khau quan tri phan Cau hinh AI & Nguon AI du phong moi phien mo tool, va sua loi tra loi rong cua model suy luan (Groq gpt-oss-120b / OpenRouter) khi xoay vong",
+  "version": "1.1.12",
+  "released_at": "2026-12-17T15:43:45.518910+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.12/pancake_ai_sale-v1.1.12.zip",
+  "sha256": "91aef6f512108eb8f5ab82d9b416e15d2b58249f45ca104a612b910ef42a339f",
+  "signature": "tBp0Rr3OTQECvtwP1B_XqK22nXDSAtBut-UB7cmM552ve0y9-_393aP3_0s4hClRgNrZD2WH4sE3e7OpZ-6pCA",
+  "changelog": "Returning customer & Botcake Private Reply quick-reply support, same-post duplicate guard, staff dot preservation & Thai ad-reply notice fix",
   "min_updater_version": "1.0.0"
 }
