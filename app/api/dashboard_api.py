@@ -963,7 +963,6 @@ async def trigger_system_update(_=Depends(verify_auth)):
     if os.name == "nt":
         creation_flags = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
 

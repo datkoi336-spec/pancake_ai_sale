@@ -1,9 +1,9 @@
 {
-  "version": "1.1.13",
-  "released_at": "2026-12-17T16:34:55.628575+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.13/pancake_ai_sale-v1.1.13.zip",
-  "sha256": "c6ecc44cffb4784194acd6c8558f71cf67978b180c026a65eea8c03c1cfb63f2",
-  "signature": "8GHpa4NEVNqSLPeL-hR6nRllbOPisTPUk1n3mf2NMXKjhHHyn9my4ieVIfYhxAJPxpyzYnVtp_mbwIZbqweZDg",
-  "changelog": "Fix real Pancake Botcake Private Reply post-content extraction (att.name + admin_name Botcake) and same-message staff dot detection",
+  "version": "1.1.14",
+  "released_at": "2026-12-17T17:21:00.780646+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.14/pancake_ai_sale-v1.1.14.zip",
+  "sha256": "00b40b28312bcd0c6fe497bbc4fcb3f99fb661efb8557f097f9813f621602c91",
+  "signature": "pzlnFdo6_Pi0nAWbf4SxUO-fduGnB7FT53Kgq4D0IGI6bSbB8XouB30fSql6hSyoSMYUIPMcCv5qhjTRRa2LCw",
+  "changelog": "Fix Dashboard Update button self-kill in stop_app.bat and switch updater HTTP downloads to fast IPv4 httpx with certifi SSL",
   "min_updater_version": "1.0.0"
 }

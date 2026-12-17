@@ -5,7 +5,7 @@ cd /d "%~dp0"
 :: Stop any process listening on port 8000
 for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":8000 " ^| findstr "LISTENING"') do (
     if not "%%a"=="0" (
-        taskkill /F /T /PID %%a >nul 2>&1
+        taskkill /F /PID %%a >nul 2>&1
     )
 )
 

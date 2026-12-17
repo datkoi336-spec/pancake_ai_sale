@@ -268,13 +268,28 @@ def send_telegram_notification(
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = json.dumps({
+    payload_dict = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
-    }).encode("utf-8")
+    }
+    try:
+        import httpx
+        with httpx.Client(
+            transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+            timeout=5.0,
+        ) as client:
+            resp = client.post(url, json=payload_dict)
+            return resp.status_code == 200
+    except ImportError:
+        pass
+    except Exception as exc:
+        if logger:
+            logger.warning(f"Telegram notification failed: {type(exc).__name__}")
+        return False
 
+    payload = json.dumps(payload_dict).encode("utf-8")
     req = urllib.request.Request(
         url,
         data=payload,

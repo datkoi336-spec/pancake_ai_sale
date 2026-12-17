@@ -42,6 +42,29 @@ from updater_core import (
 )
 
 
+def _get_ipv4_httpx_client(timeout: float):
+    """Tạo httpx.Client ép dùng IPv4 (tránh treo 40-120s do IPv6 hoặc lỗi SSL trên Windows Server cũ)."""
+    try:
+        import httpx
+        return httpx.Client(
+            transport=httpx.HTTPTransport(local_address="0.0.0.0"),
+            timeout=timeout,
+            follow_redirects=True,
+        )
+    except Exception:
+        return None
+
+
+def _get_ssl_context():
+    """SSL context ưu tiên certifi cho urllib fallback trên Windows Server cũ."""
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
 def fetch_remote_manifest(version_url: str, timeout: float = 15.0) -> dict:
     if version_url.startswith("file://"):
         local_path = Path(urllib.request.url2pathname(version_url[7:]))
@@ -51,12 +74,16 @@ def fetch_remote_manifest(version_url: str, timeout: float = 15.0) -> dict:
         with open(version_url, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    req = urllib.request.Request(
-        version_url,
-        headers={"User-Agent": "PancakeAISale-Updater/1.0", "Cache-Control": "no-cache"},
-        method="GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    headers = {"User-Agent": "PancakeAISale-Updater/1.0", "Cache-Control": "no-cache"}
+    client = _get_ipv4_httpx_client(timeout)
+    if client is not None:
+        with client:
+            resp = client.get(version_url, headers=headers)
+            resp.raise_for_status()
+            return resp.json()
+
+    req = urllib.request.Request(version_url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -70,12 +97,20 @@ def download_file(url: str, dest_path: Path, timeout: float = 120.0) -> None:
         shutil.copy2(Path(url), dest_path)
         return
 
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "PancakeAISale-Updater/1.0"},
-        method="GET",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest_path, "wb") as out:
+    headers = {"User-Agent": "PancakeAISale-Updater/1.0"}
+    client = _get_ipv4_httpx_client(timeout)
+    if client is not None:
+        with client:
+            with client.stream("GET", url, headers=headers) as resp:
+                resp.raise_for_status()
+                with open(dest_path, "wb") as out:
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if chunk:
+                            out.write(chunk)
+        return
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout, context=_get_ssl_context()) as resp, open(dest_path, "wb") as out:
         shutil.copyfileobj(resp, out, length=65536)
 
 

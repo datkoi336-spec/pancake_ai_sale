@@ -2844,3 +2844,46 @@ async def test_real_pancake_botcake_private_reply_v150_and_same_msg_staff_dot(db
 
     sc2 = (await db_session.execute(select(StaffControl).where(StaffControl.pancake_conversation_id == "p1_staff_dot_v150"))).scalar_one_or_none()
     assert sc2 is not None and sc2.staff_active is True
+
+
+def test_dashboard_updater_never_self_kills_and_uses_ipv4_httpx(tmp_path, monkeypatch):
+    from pathlib import Path
+    import httpx
+    import updater
+
+    root_dir = Path(__file__).resolve().parent.parent
+
+    # 1. stop_app.bat không được dùng taskkill /T (nếu có /T sẽ tự diệt tiến trình updater.py con của web UI)
+    stop_bat = (root_dir / "stop_app.bat").read_text(encoding="utf-8")
+    assert "taskkill /F /PID" in stop_bat
+    assert "/T /PID" not in stop_bat
+
+    # 2. trigger_system_update không gộp DETACHED_PROCESS với CREATE_NO_WINDOW
+    dash_api = (root_dir / "app" / "api" / "dashboard_api.py").read_text(encoding="utf-8")
+    fn_idx = dash_api.index("async def trigger_system_update")
+    fn_block = dash_api[fn_idx:fn_idx + 1200]
+    assert "DETACHED_PROCESS" not in fn_block
+
+    # 3. _get_ipv4_httpx_client trả về httpx.Client hợp lệ
+    real_client = updater._get_ipv4_httpx_client(10.0)
+    assert isinstance(real_client, httpx.Client)
+    real_client.close()
+
+    # 4. fetch_remote_manifest & download_file chạy sạch qua httpx MockTransport
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/version.json"):
+            return httpx.Response(200, json={"version": "1.1.14", "sha256": "abc"})
+        return httpx.Response(200, content=b"PK\x03\x04TESTZIP")
+
+    monkeypatch.setattr(
+        updater,
+        "_get_ipv4_httpx_client",
+        lambda timeout: httpx.Client(transport=httpx.MockTransport(handler), timeout=timeout),
+    )
+
+    manifest = updater.fetch_remote_manifest("https://example.com/version.json", timeout=5.0)
+    assert manifest["version"] == "1.1.14"
+
+    out_zip = tmp_path / "pkg.zip"
+    updater.download_file("https://example.com/pkg.zip", out_zip, timeout=5.0)
+    assert out_zip.read_bytes() == b"PK\x03\x04TESTZIP"
