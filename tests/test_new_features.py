@@ -3073,3 +3073,100 @@ async def test_get_conversations_passes_order_by_updated_at_for_returning_custom
         assert "until" in captured["params"]
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_long_conv_keeps_d134_product_no_random_dmt15_and_humanizes_reply(db_session):
+    from datetime import datetime, timedelta
+    from app.models.product import Product
+    from app.services.ai_engine import AIEngine
+    from app.services.conversation_service import ConversationService
+
+    db_session.add_all([
+        Product(
+            code="D134",
+            name="🔥🔥 ໂປຣໂມຊັນ T151 ສຸດຄຸ້ມ 💥",
+            price=269000,
+            description="ໂຄມໄຟພະລັງງານແສງຕາເວັນ 10W ກັນນ້ຳ IP67",
+            is_active=True,
+        ),
+        Product(
+            code="DMT15",
+            name="ໂຄມໄຟເຕືອນໄພ LED 24V",
+            price=135000,
+            description="ໂຄມໄຟພະລັງງານສຳລັບລົດ ສົ່ງຟຣີ",
+            is_active=True,
+        ),
+    ])
+    await db_session.commit()
+
+    base_t = datetime.utcnow() - timedelta(minutes=20)
+    conv = Conversation(
+        pancake_conversation_id="p1_cimkojlub_d134",
+        page_id="p1",
+        customer_name="Cimkojlub Suab",
+        detected_language=Language.LAO,
+        status=ConversationStatus.AI_ACTIVE,
+        ai_enabled=True,
+    )
+    db_session.add(conv)
+    await db_session.commit()
+    await db_session.refresh(conv)
+
+    # Message 1: Ad Card D134 ở đầu hội thoại, theo sau bởi 32 tin nhắn + echo trùng (giống ca Cimkojlub Suab 37 dòng)
+    msgs = [
+        Message(
+            conversation_id=conv.id,
+            sender=MessageSender.SYSTEM,
+            content="[Quảng cáo/Đính kèm]: D134/ ໂຄມໄຟພະລັງງານແສງຕາເວັນ 10W",
+            created_at=base_t,
+        )
+    ]
+    for i in range(1, 17):
+        t = base_t + timedelta(seconds=i * 15)
+        msgs.append(Message(
+            conversation_id=conv.id,
+            sender=MessageSender.AI,
+            content=f"ລຸ້ນ T151 ລາຄາ 269,000 ກີບ ຊື້ 1 ແຖມ 1 (ຮອບ {i})",
+            created_at=t,
+        ))
+        # Echo từ Pancake
+        msgs.append(Message(
+            conversation_id=conv.id,
+            sender=MessageSender.STAFF,
+            content=f"ລຸ້ນ T151 ລາຄາ 269,000 ກີບ ຊື້ 1 ແຖມ 1 (ຮອບ {i})",
+            created_at=t + timedelta(seconds=1),
+        ))
+    db_session.add_all(msgs)
+    await db_session.commit()
+
+    cs = ConversationService()
+    eng = AIEngine()
+
+    # 1. Sau >25 tin nhắn, _find_latest_post_product & resolve_conversation_product_code vẫn PHẢI tìm ra D134!
+    matched_prod, _anchor_id = await cs._find_latest_post_product(db_session, conv.id)
+    assert matched_prod is not None and matched_prod.code == "D134"
+    assert await cs.resolve_conversation_product_code(db_session, conv.id) == "D134"
+
+    # 2. _build_product_context với các từ chung chung ("แต่อยากได้อยู่ สินค้าพร้อมส่ง") TUYỆT ĐỐI KHÔNG được đổ nhầm DMT15 (135,000) vào!
+    ctx_generic = await eng._build_product_context(db_session, "แต่อยากได้อยู่ ສິນຄ້າມີພ້ອມສົ່ງເດີເຈົ້າ ລາຄາ")
+    assert "DMT15" not in ctx_generic
+    assert "TUYỆT ĐỐI KHÔNG" in ctx_generic
+
+    # 3. _build_conversation_history phải gộp/loại bỏ echo trùng giữa AI và STAFF
+    hist = await eng._build_conversation_history(db_session, conv)
+    asst_msgs = [h["content"] for h in hist if h["role"] == "assistant"]
+    assert len(asst_msgs) == len(set(asst_msgs))
+
+    # 4. _humanize_reply làm sạch Markdown **/*, bỏ mã [DMT15], bỏ "ສະບາຍດີທ່ານ..." khi đã nói chuyện giữa chừng, đổi từ Thái lai sang Lào
+    humanized = eng._humanize_reply(
+        "ສະບາຍດີທ່ານ Cimkojlub Suab!\n\n**[DMT15]** ລາຄາ *269,000 ກີບ* ເດີ້ຈ้า",
+        has_history=True,
+        customer_name="Cimkojlub Suab",
+        lang=Language.LAO,
+    )
+    assert "ສະບາຍດີທ່ານ" not in humanized
+    assert "**" not in humanized and "*" not in humanized
+    assert "[DMT15]" not in humanized
+    assert "จ้า" not in humanized
+    assert "269,000 ກີບ" in humanized

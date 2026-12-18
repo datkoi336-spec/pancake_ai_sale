@@ -1,9 +1,9 @@
 {
-  "version": "1.1.16",
-  "released_at": "2026-12-18T01:34:39.351330+00:00",
-  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.16/pancake_ai_sale-v1.1.16.zip",
-  "sha256": "a8d054a12dd69cbcd45d098e4baefa17d61e4341a0de0eabf13319e4d9d1e724",
-  "signature": "Rwl55ZukPPQ15nZzOS83qWOoUPFh5Bs9C2CYv6zo7bFch-Zlr_adz42ZnZjEVJieuRpKxCjK2Je4PR4-TPWqAw",
-  "changelog": "Sort Pancake get_conversations by updated_at so returning customers from days/months ago always appear immediately in polling",
+  "version": "1.1.17",
+  "released_at": "2026-12-18T14:21:02.604103+00:00",
+  "download_url": "https://github.com/datkoi336-spec/pancake_ai_sale/releases/download/v1.1.17/pancake_ai_sale-v1.1.17.zip",
+  "sha256": "34d310e5b6a0ffc0fb071dbe1e18f9ea2b38ad69ef70c02d7047a1906bbd2f57",
+  "signature": "COG-exPWglwq_331Gtp4fcwE6dtpRrhmoRHLFQLIuePRLpDONDXoa2DnE9iMgF1cWpyocprWkI8AaxmwKSAdBw",
+  "changelog": "Fix wrong-product quotes on long conversations (200-msg lookup + strict product context + echo dedup) and humanize Lao sales replies",
   "min_updater_version": "1.0.0"
 }

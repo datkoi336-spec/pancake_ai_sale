@@ -570,7 +570,7 @@ class ConversationService:
             select(Message.id, Message.sender, Message.content, Message.raw_payload)
             .where(Message.conversation_id == conv_id)
             .order_by(Message.created_at.desc(), Message.id.desc())
-            .limit(25)
+            .limit(200)
         )
         hist_rows = (await db.execute(hist_stmt)).all()
         for m_id, _h_sender, h_content, h_raw in hist_rows:
@@ -1490,7 +1490,7 @@ class ConversationService:
             select(Message.content, Message.raw_payload)
             .where(Message.conversation_id == conversation_id)
             .order_by(Message.created_at.desc(), Message.id.desc())
-            .limit(25)
+            .limit(200)
         )
         rows = (await db.execute(hist_stmt)).all()
         for h_content, h_raw in rows:

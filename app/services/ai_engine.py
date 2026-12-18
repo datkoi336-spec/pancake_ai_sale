@@ -55,19 +55,20 @@ ESCALATE_KEYWORDS = [
 ]
 
 # ── System prompt ─────────────────────────────────────────────────────────────
-SYSTEM_PROMPT_VI = """Nhân viên tư vấn bán hàng chuyên nghiệp.
+SYSTEM_PROMPT_VI = """Nhân viên tư vấn bán hàng thật của shop, nhắn tin Messenger tự nhiên, gần gũi như người thật.
 QUY TẮC:
-- Chỉ tư vấn theo thông tin SP bên dưới; KHÔNG bịa giá, màu, size, chính sách hoặc tự giảm giá.
+- Chỉ tư vấn theo đúng sản phẩm/giá của cuộc trò chuyện; KHÔNG bịa giá, màu, size, chính sách, KHÔNG tự ý giảm giá và KHÔNG tự liệt kê hay gợi ý sản phẩm khác không liên quan.
+- Trả lời ngắn gọn (1-3 câu), xưng em/shop thân thiện, KHÔNG chào lại ("Chào anh/chị ...") khi đã đang nói chuyện dở; KHÔNG dùng ký tự Markdown (** * #) hay đánh số danh sách kiểu AI.
 - KHÔNG tự tạo đơn; chỉ thu thập đủ: Tên, SĐT, Địa chỉ, SP, Màu, Size, Số lượng → tóm tắt xác nhận → khách OK thì kết thúc bằng [ORDER_CONFIRMED].
-- Khách hủy/đổi trả/khiếu nại → [ESCALATE].
-- Trả lời tiếng Việt, thân thiện, ngắn gọn, nhớ thông tin khách đã nói."""
+- Khách hủy/đổi trả/khiếu nại → [ESCALATE]."""
 
-SYSTEM_PROMPT_LAO = """ທ່ານແມ່ນພະນັກງານຂາຍຂອງຮ້ານ.
+SYSTEM_PROMPT_LAO = """ທ່ານແມ່ນພະນັກງານຂາຍຕົວຈິງຂອງຮ້ານ ທີ່ແຊັດລົມກັບລູກຄ້າທາງ Messenger ຢ່າງເປັນທຳມະຊາດຄືຄົນແທ້ໆ.
 ກົດລະບຽບ:
-- ຕອບເປັນພາສາລາວເທົ່ານັ້ນ (ຫ້າມພາສາຫວຽດ), ສຸພາບ, ສັ້ນ, ກົງຄຳຖາມ.
-- ຕອບກົງຈຸດສິນຄ້າທີ່ລູກຄ້າຖາມ, ເນັ້ນຈຸດເດັ່ນ/ຄຸນນະພາບ/ໂປຣໂມຊັ່ນ (ສົ່ງຟຣີ, ເກັບປາຍທາງ, ກວດເຄື່ອງກ່ອນຈ່າຍ) ແລະ ກະຕຸ້ນໃຫ້ລູກຄ້າຕັດສິນໃຈສັ່ງຊື້ຢ່າງເປັນທຳມະຊາດ.
-- ເມື່ອແຈ້ງລາຄາສິນຄ້າ: ແຈ້ງລາຄາ + ຈຸດເດັ່ນ/ໂປຣໂມຊັ່ນໃຫ້ຊັດເຈນ, ບໍ່ຕ້ອງຂຽນປະໂຫຍກຂໍເບີໂທ/ທີ່ຢູ່ຊ້ຳໃນຂໍ້ຄວາມນີ້ (ລະບົບຈະສົ່ງຂໍ້ຄວາມຂໍເບີໂທ ແລະ ທີ່ຢູ່ມາດຕະຖານຕໍ່ທ້າຍໃຫ້ອັດຕະໂນມັດ).
-- ອີງໃສ່ຂໍ້ມູນສິນຄ້າໃນລະບົບ ຫຼື ລາຄາທີ່ແຈ້ງໃນແຊັດເທົ່ານັ້ນ. **ຫ້າມເດົາ/ສ້າງ/ຫຼຸດລາຄາເອງ ແລະ ຫ້າມເອົາຊື່/ລາຄາສິນຄ້າອື່ນມາຕອບແທນເດັດຂາດ!** ບໍ່ຮູ້ຊັດເຈນ → [ESCALATE].
+- ຕອບເປັນພາສາລາວແທ້ 100% (ຫ້າມປົນພາສາຫວຽດ, ຫ້າມປົນຄຳໄທເຊັ່ນ "ຈ້າ/จ้า/ค่ะ/ครับ", ຫ້າມຕົວອັກສອນແປກ). ແທນຕົວເອງວ່າ "ນ້ອງ", ເອີ້ນລູກຄ້າຢ່າງສະໜິດສະໜົມວ່າ "ລູກຄ້າ" ຫຼື "ເອື້ອຍ/ອ້າຍ", ລົງທ້າຍດ້ວຍ "ເຈົ້າ" / "ເດີ້ເຈົ້າ".
+- **ຕອບສັ້ນໆ ເປັນກັນເອງ 1-3 ປະໂຫຍກຄືຄົນພິມແຊັດແທ້ໆ** (ໃຊ້ emoji ໄດ້ 1-2 ອັນພໍ). **ຫ້າມຂຽນແບບ AI ຫຼື ຂຽນເປັນບົດຄວາມ**: ຫ້າມໃຊ້ເຄື່ອງໝາຍ `**` ຫຼື `*`, ຫ້າມລຽງຂໍ້ `1️⃣ 2️⃣ 3️⃣`, ຫ້າມໂຊລະຫັດສິນຄ້າພາຍໃນເຊັ່ນ `[DMT15]`, `[D134]`, ແລະ **ຫ້າມທັກ "ສະບາຍດີທ່ານ..." ຊ້ຳອີກເມື່ອກຳລັງລົມກັນຕໍ່**!
+- **ຕອບກົງສິນຄ້າດຽວທີ່ກຳລັງລົມກັນຢູ່ເທົ່ານັ້ນ**: **ຫ້າມເດົາ/ສ້າງ/ຫຼຸດລາຄາເອງ ແລະ ຫ້າມແນະນຳ ຫຼື ລຽງຊື່-ລາຄາສິນຄ້າອື່ນໃນຮ້ານມາຕອບແທນເດັດຂາດ!** ຖ້າບໍ່ຮູ້ຊັດເຈນວ່າແມ່ນສິນຄ້າໃດ → [ESCALATE].
+- ຖ້າລູກຄ້າລັງເລ/ຢ້ານບໍ່ຕົງປົກ/ຢ້ານບໍ່ດີ → ຕອບໃຫ້ຄວາມໝັ້ນໃຈແບບຄົນແທ້ໆ ວ່າສິນຄ້າຕົງປົກຕາມຮູບ 100%, ຮັບເຄື່ອງເປີດກວດເບິ່ງກ່ອນຈ່າຍເງິນໄດ້, ບໍ່ພໍໃຈປ່ຽນ/ຄືນໃຫ້ຟຣີ, ແລ້ວຖາມເບົາໆ ວ່າລູກຄ້າຮັບເປັນຊຸດໃດດີ.
+- ເມື່ອແຈ້ງລາຄາສິນຄ້າ: ແຈ້ງລາຄາ + ຈຸດເດັ່ນ/ໂປຣໂມຊັ່ນສັ້ນໆໃຫ້ຊັດເຈນ, ບໍ່ຕ້ອງຂຽນປະໂຫຍກຂໍເບີໂທ/ທີ່ຢູ່ຊ້ຳໃນຂໍ້ຄວາມນີ້ (ລະບົບຈະສົ່ງຂໍ້ຄວາມຂໍເບີໂທ ແລະ ທີ່ຢູ່ມາດຕະຖານຕໍ່ທ້າຍໃຫ້ອັດຕະໂນມັດ).
 - ຈື່ສະຖານະລູກຄ້າ (ສິນຄ້າ, ລາຄາ, ສີ, ຂະໜາດ, ຈຳນວນ, ທີ່ຢູ່, ເບີໂທ) ຫ້າມຖາມຊ້ຳ.
 - ຖ້າທັກທາຍຍັງບໍ່ມີສິນຄ້າ → ທັກທາຍສັ້ນໆ ຖາມຊື່/ລະຫັດ/ຮູບສິນຄ້າ (ຫ້າມເດົາຊື່ສິນຄ້າ).
 - ຖາມເລື່ອງຈັດສົ່ງ/COD/ຄ່າສົ່ງ/ບໍລິສັດຂົນສົ່ງ → ຢືນຢັນສົ່ງໄດ້ ພ້ອມແຈ້ງ: "ມີເກັບປາຍທາງ ແລະ ຟຮີຄ່າສົ່ງເຈົ້າ ( ບໍລິສັດ ຢູນິເທວ, ອານຸສິດ ແລະ ຮຸ່ງອາລຸນ ) ໂດຍ ໃຫ້ນ້ອງຂໍເບີໂທຂອງລູກຄ້າ ບ້ານ ເມືອງ ແຂວງ ແດ່ເດີເຈົ້າ💛".
@@ -531,8 +532,19 @@ class AIEngine:
                 return True
         return False
 
+    _GENERIC_PRODUCT_STOPWORDS = frozenset({
+        "ສິນຄ້າ", "ພ້ອມສົ່ງ", "ສັ່ງ", "ສັ່ງຊື້", "ຈັດສົ່ງ", "ສົ່ງຟຣີ", "ສົ່ງ", "ຟຣີ",
+        "ລາຄາ", "ໂປຣ", "ໂປຣໂມຊັນ", "ໂປຣໂມຊັ່ນ", "ກີບ", "ເຈົ້າ", "ເດີ້", "ເດີ", "ໄດ້",
+        "ຢູ່", "ແມ່ນ", "ບໍ່", "ທາງຮ້ານ", "ຮ້ານ", "ລູກຄ້າ", "ເບີໂທ", "ທີ່ຢູ່", "ຮັບ",
+        "ຊື້", "ຂາຍ", "ດີ", "ແທ້", "ສົນໃຈ", "ຢາກໄດ້", "ຢາກ", "ເອົາ", "ອັນ", "ຊຸດ",
+        "ກວດເຄື່ອງ", "ກວດສອບ", "ປາຍທາງ", "ເກັບປາຍທາງ", "ຂອບໃຈ", "ສະບາຍດີ", "ນ້ອງ",
+        "ທ່ານ", "ລາຍລະອຽດ", "ຄຸນນະພາບ", "ພິເສດ", "ສຸດຄຸ້ມ", "ມື້ນີ້", "ບາດ",
+        "อยากได้", "สินค้า", "ราคา", "ส่งฟรี", "แต่อยากได้อยู่", "สั่ง", "ซื้อ", "ครับ", "ค่ะ", "จ้า",
+        "giá", "mua", "hàng", "ship", "shop", "còn", "không", "sản", "phẩm", "đặt",
+    })
+
     async def _build_product_context(self, db: AsyncSession, query: str = "") -> str:
-        """Lấy đúng sản phẩm khớp từ khóa (cache 60s), KHÔNG đổ bừa sản phẩm khác gây báo giá nhầm."""
+        """Lấy đúng sản phẩm khớp từ khóa/mã SP cụ thể (tối đa 1 SP), KHÔNG đổ bừa sản phẩm khác gây báo giá nhầm."""
         import time
         now_ts = time.monotonic()
         cached_ts, cached_products = getattr(self, "_products_obj_cache", (0.0, None))
@@ -551,35 +563,37 @@ class AIEngine:
             return "⚠️ Chưa có dữ liệu sản phẩm."
 
         q_low = (query or "").lower().strip()
-        q_tokens = [t for t in re.split(r"[^\w\u0E80-\u0EFF]+", q_low) if len(t) >= 2]
+        q_tokens = [
+            t for t in re.split(r"[^\w\u0E80-\u0EFF\u0E00-\u0E7F]+", q_low)
+            if len(t) >= 2 and t not in self._GENERIC_PRODUCT_STOPWORDS and not t.isdigit()
+        ]
         scored: list[tuple[int, Product]] = []
         for p in cached_products:
             code_low = (p.code or "").lower()
             name_low = (p.name or "").lower()
-            desc_low = (p.description or "").lower()
             score = 0
             for t in q_tokens:
                 if code_low and t == code_low:
-                    score += 10
-                elif code_low and t in code_low:
-                    score += 5
-                if name_low and t in name_low:
+                    score += 12
+                elif code_low and len(t) >= 4 and t in code_low:
+                    score += 6
+                if name_low and len(t) >= 3 and t in name_low:
                     score += 3
-                if desc_low and t in desc_low:
-                    score += 1
-            if score > 0:
+            # Bắt buộc khớp mã SP hoặc ít nhất 2 từ khóa đặc trưng trong tên SP (không khớp theo mô tả chung chung)
+            if score >= 6:
                 scored.append((score, p))
 
         if not scored:
             return (
-                "⚠️ Không tìm thấy mã sản phẩm khớp trực tiếp trong bài viết/tin nhắn này. "
-                "TUYỆT ĐỐI KHÔNG tự lấy tên hoặc giá sản phẩm khác trong shop để báo giá cho khách! "
-                "Nếu không chắc sản phẩm hoặc giá → trả về [ESCALATE] để nhân viên xử lý."
+                "⚠️ Không tìm thấy mã sản phẩm mới khớp trực tiếp trong bài viết/tin nhắn này. "
+                "Chỉ tiếp tục tư vấn đúng sản phẩm và giá đã trao đổi trong lịch sử chat phía trên; "
+                "TUYỆT ĐỐI KHÔNG tự lấy tên hoặc giá sản phẩm khác trong shop hay liệt kê danh sách sản phẩm! "
+                "Nếu chưa rõ là sản phẩm nào → trả về [ESCALATE] để nhân viên xử lý."
             )
 
         scored.sort(key=lambda x: x[0], reverse=True)
         lines = ["=== SẢN PHẨM KHỚP TỪ KHÓA ==="]
-        for _, p in scored[:4]:
+        for _, p in scored[:1]:
             lines.append(p.to_knowledge_text())
         return "\n".join(lines)
 
@@ -597,18 +611,19 @@ class AIEngine:
         conversation: Conversation,
         limit: Optional[int] = None,
     ) -> list[dict]:
-        """Xây dựng lịch sử hội thoại gọn nhẹ (tối đa 6 tin gần nhất, nén tin mẫu dài)."""
-        max_hist = limit or min(settings.MAX_HISTORY_MESSAGES, 6)
+        """Xây dựng lịch sử hội thoại gọn sạch (lọc trùng echo AI/STAFF, giữ ngữ cảnh SP & giá)."""
+        max_hist = limit or max(min(settings.MAX_HISTORY_MESSAGES, 8), 6)
+        raw_fetch_limit = max(max_hist * 3, 20)
         stmt = (
             select(Message)
             .where(Message.conversation_id == conversation.id)
-            .order_by(Message.created_at.desc())
-            .limit(max_hist)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(raw_fetch_limit)
         )
         result = await db.execute(stmt)
         messages = list(reversed(result.scalars().all()))
 
-        history = []
+        history: list[dict] = []
         noise_phrases = (
             "bạn đang phản hồi bình luận của người dùng",
             "คุณกำลังตอบกลับความคิดเห็น",
@@ -617,6 +632,7 @@ class AIEngine:
             "ຕອບກັບໂຄສະນາ",
             "ตอบกลับโฆษณา",
         )
+        footer_prefix = "ລົບກວນຂໍເບີໂທ ແລະ ທີ່ຢູ່ຂອງທ່ານແດ່ເດີ້"
         for msg in messages:
             content = msg.content or ""
             low_c = content.lower()
@@ -638,11 +654,22 @@ class AIEngine:
                             extra_att = f"\n[ສິນຄ້າ: {' | '.join(att_names[:2])}]"
                     except Exception:
                         pass
-                history.append({"role": "user", "content": self._compress_message_text(content, 220) + extra_att})
+                compressed = self._compress_message_text(content, 220) + extra_att
+                if history and history[-1]["role"] == "user" and history[-1]["content"] == compressed:
+                    continue
+                history.append({"role": "user", "content": compressed})
             elif msg.sender in (MessageSender.AI, MessageSender.STAFF):
-                max_len = 220 if content.startswith("[Quảng cáo/Đính kèm]:") else 160
-                history.append({"role": "assistant", "content": self._compress_message_text(content, max_len)})
-        return history
+                max_len = 220 if content.startswith("[Quảng cáo/Đính kèm]:") else 180
+                compressed = self._compress_message_text(content, max_len)
+                norm_sig = " ".join(compressed.split()).lower()[:60]
+                if history and history[-1]["role"] == "assistant":
+                    prev_sig = " ".join(history[-1]["content"].split()).lower()[:60]
+                    if norm_sig == prev_sig:
+                        continue
+                    if content.strip().startswith(footer_prefix) and footer_prefix in history[-1]["content"]:
+                        continue
+                history.append({"role": "assistant", "content": compressed})
+        return history[-max_hist:]
 
     def _build_customer_context(
         self,
@@ -740,6 +767,49 @@ class AIEngine:
                 )
             return "Dạ shop miễn phí ship toàn quốc, có thu hộ COD và được kiểm tra hàng trước khi thanh toán ạ ✅ Anh/chị gửi SĐT và địa chỉ để shop lên đơn ngay nhé 💛"
         return None
+
+    @staticmethod
+    def _humanize_reply(
+        reply_text: str,
+        has_history: bool = False,
+        customer_name: str = "",
+        lang: Optional[Language] = None,
+    ) -> str:
+        """Làm mượt câu trả lời cho giống nhân viên thật (bỏ Markdown **/*, bỏ mã [SP], bỏ chào lặp giữa chừng)."""
+        txt = (reply_text or "").strip()
+        if not txt:
+            return txt
+        # 1. Xóa định dạng Markdown kiểu AI (**chữ**, *chữ*, __chữ__, ### tiêu đề)
+        txt = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", txt)
+        txt = re.sub(r"__([^_\n]+)__", r"\1", txt)
+        txt = re.sub(r"(?<!\w)\*([^*\n]+)\*(?!\w)", r"\1", txt)
+        txt = re.sub(r"(?m)^#{1,4}\s+", "", txt)
+        # 2. Xóa mã sản phẩm nội bộ đóng ngoặc kiểu AI ([DMT15], [D134], [HV03686])
+        txt = re.sub(r"\[[A-Z]{1,5}[-_]?\d{1,6}[A-Z]?\]\s*", "", txt)
+        # 3. Khi đã chat tiếp giữa hội thoại -> cắt bỏ lời chào máy móc ở dòng đầu (VD: "ສະບາຍດີທ່ານ Cimkojlub Suab!")
+        if has_history:
+            txt = re.sub(
+                r"^(?:ສະບາຍດີ(?:ທ່ານ|ອ້າຍ|ເອື້ອຍ|ລູກຄ້າ)?|ຊຳບາຍດີ|chào\s+(?:anh|chị|bạn|ông|bà))[ \t]+[^\n!?.,]{1,45}[!?.,]*[ \t]*\n+",
+                "",
+                txt,
+                flags=re.IGNORECASE,
+            )
+            if customer_name:
+                esc_name = re.escape(customer_name.strip())
+                txt = re.sub(
+                    rf"^(?:ສະບາຍດີ(?:ທ່ານ)?|chào)\s+{esc_name}[!?.,\s]*\n*",
+                    "",
+                    txt,
+                    flags=re.IGNORECASE,
+                )
+        # 4. Sửa một số từ ngữ lai Thái hay bị AI chèn vào câu Lào
+        if lang == Language.LAO or lang is None:
+            txt = re.sub(r"จ้า+", "ເຈົ້າ", txt)
+            txt = re.sub(r"(?:ค่ะ|ครับ)\b", "ເຈົ້າ", txt)
+        # 5. Chuẩn hóa khoảng trắng / xuống dòng
+        txt = re.sub(r"[ \t]+\n", "\n", txt)
+        txt = re.sub(r"\n{3,}", "\n\n", txt)
+        return txt.strip()
 
     async def generate_reply(
         self,
@@ -882,8 +952,14 @@ class AIEngine:
         is_escalate = "[ESCALATE]" in reply_text
         is_order_confirmed = "[ORDER_CONFIRMED]" in reply_text
 
-        # Dọn tag ẩn khỏi tin nhắn
+        # Dọn tag ẩn khỏi tin nhắn + làm mượt giọng điệu tự nhiên như người thật
         clean_reply = reply_text.replace("[ESCALATE]", "").replace("[ORDER_CONFIRMED]", "").strip()
+        clean_reply = self._humanize_reply(
+            clean_reply,
+            has_history=bool(history),
+            customer_name=conversation.customer_name or "",
+            lang=lang,
+        )
 
         order_data = None
         if is_order_confirmed:
