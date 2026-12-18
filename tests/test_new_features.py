@@ -3045,3 +3045,31 @@ async def test_botcake_private_reply_empty_attachments_uses_activities_dmt34_and
             assert mock_send2.await_count == 1
             assert "V40" in mock_send2.await_args.args[1]
             assert mock_send2.await_args.kwargs.get("content_urls") == ["https://example.com/v40.jpg"]
+
+
+@pytest.mark.asyncio
+async def test_get_conversations_passes_order_by_updated_at_for_returning_customers(monkeypatch):
+    import httpx
+    from app.services.pancake_inbox import pancake_inbox
+
+    captured = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["params"] = dict(request.url.params)
+        return httpx.Response(200, json={"success": True, "conversations": []})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(pancake_inbox, "_check_configured", lambda: None)
+    monkeypatch.setattr(pancake_inbox, "_resolve_page", lambda **_kw: ("p1", "tok1"))
+    monkeypatch.setattr(pancake_inbox, "_get_client", AsyncMock(return_value=client))
+
+    try:
+        res = await pancake_inbox.get_conversations(page=1)
+        assert res["success"] is True
+        assert captured["params"]["order_by"] == "updated_at"
+        assert captured["params"]["page_number"] == "1"
+        assert "since" in captured["params"]
+        assert "until" in captured["params"]
+    finally:
+        await client.aclose()

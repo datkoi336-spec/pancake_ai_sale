@@ -306,7 +306,7 @@ class PollingWorker:
                 self._page_error_counts[pid] = 0
                 self._page_backoff_until.pop(pid, None)
 
-                # Loại bỏ trùng conv_id trước khi sort và cắt top 30
+                # Loại bỏ trùng conv_id trước khi sort và cắt top 40
                 deduped = []
                 seen_page_cids = set()
                 for c in page_convs:
@@ -315,7 +315,7 @@ class PollingWorker:
                         seen_page_cids.add(cid)
                         deduped.append(c)
                 deduped.sort(key=lambda c: str(c.get("updated_at") or ""), reverse=True)
-                conversations.extend(deduped[:30])
+                conversations.extend(deduped[:40])
             except PancakeAPIError as e:
                 err_cnt = self._page_error_counts.get(pid, 0) + 1
                 self._page_error_counts[pid] = err_cnt

@@ -106,13 +106,14 @@ class PancakeInboxService:
         status: str = None,
         since: int = None,
         until: int = None,
+        order_by: str = "updated_at",
         page_id: str = None,
         access_token: str = None,
     ) -> dict:
         """
         Lấy danh sách cuộc hội thoại của trang
         GET /pages/{page_id}/conversations
-        Pancake yêu cầu: since, until (Unix timestamp), page_number
+        Pancake yêu cầu: since, until (Unix timestamp), page_number, order_by=updated_at
         """
         self._check_configured()
         pid, tok = self._resolve_page(page_id=page_id, access_token=access_token)
@@ -128,6 +129,7 @@ class PancakeInboxService:
             "page_number": page,
             "since": since,
             "until": until,
+            "order_by": order_by,
         }, access_token=tok)
         if status:
             params["status"] = status
